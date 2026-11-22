@@ -3,6 +3,7 @@
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
+#include "llama-mmap.h"
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
@@ -830,6 +831,19 @@ struct llama_moe_cache::impl {
                 cpu_map[f.expert] = f.expert;
                 l.cpu_experts.push_back(f.expert);
             }
+        }
+
+        // prefetch the host pages of every expert this layer still reads from the mmap (uploads and CPU misses) in one
+        // call: large concurrent reads instead of single-thread 4K faults inside the uploads and the CPU matmul
+        if (!fills.empty() || !cpu.empty()) {
+            llama_memory_ranges mr;
+            mr.reserve(l.experts.size()*(fills.size() + cpu.size()));
+            for (const ggml_tensor * w : l.experts) {
+                const size_t sz = w->nb[2];
+                for (const auto & f : fills) { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
+                for (const auto & f : cpu)   { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
+            }
+            llama_prefetch(std::move(mr));
         }
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
