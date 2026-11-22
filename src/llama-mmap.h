@@ -88,3 +88,7 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+
+// Drop the host pages fully inside these ranges from the process working set (Windows: to the standby list).
+// The mapping stays valid; a later touch faults the pages back in. No-op elsewhere.
+void llama_evict(const llama_memory_ranges & mr);

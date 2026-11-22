@@ -1136,3 +1136,28 @@ void llama_prefetch(llama_memory_ranges mr) {
     GGML_UNUSED(mr);
 #endif
 }
+
+void llama_evict(const llama_memory_ranges & mr) {
+#if defined(_WIN32)
+    static const size_t page = [] {
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        return (size_t) info.dwPageSize;
+    }();
+    for (const auto & range : mr) {
+        if (!range.addr || range.size == 0) {
+            continue;
+        }
+        // round inward: never trim a page that is shared with a neighbouring tensor the CPU still uses
+        const uintptr_t first = ((uintptr_t) range.addr + page - 1) / page * page;
+        const uintptr_t last  = ((uintptr_t) range.addr + range.size) / page * page;
+        if (last <= first) {
+            continue;
+        }
+        // VirtualUnlock on pages that are not locked fails with ERROR_NOT_LOCKED but still removes them from the working set
+        VirtualUnlock((LPVOID) first, last - first);
+    }
+#else
+    GGML_UNUSED(mr);
+#endif
+}

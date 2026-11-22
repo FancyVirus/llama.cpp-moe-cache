@@ -863,6 +863,18 @@ struct llama_moe_cache::impl {
             }
         }
 
+        // the uploaded experts now live in VRAM: drop their host pages so RAM holds the CPU-side experts instead of duplicates
+        // (cudaMemcpyAsync from pageable memory has copied to staging before returning; a re-touch just faults back in)
+        if (!fills.empty()) {
+            llama_memory_ranges mr;
+            mr.reserve(l.experts.size()*fills.size());
+            for (const ggml_tensor * w : l.experts) {
+                const size_t sz = w->nb[2];
+                for (const auto & f : fills) { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
+            }
+            llama_evict(mr);
+        }
+
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
         st.misses += fills.size() + cpu.size();
