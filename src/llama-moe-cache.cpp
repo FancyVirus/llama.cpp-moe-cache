@@ -492,6 +492,17 @@ struct llama_moe_cache::impl {
             }
             split_sum += d.split;
         }
+        // LLAMA_MOE_CACHE_SPLIT=a,b: budget share per GPU in device order; unlike -ts, the dense layers stay where they are
+        if (const char * v = getenv("LLAMA_MOE_CACHE_SPLIT"); v != nullptr && *v != '\0') {
+            split_sum = 0.0;
+            for (device & d : devices) {
+                char * end = nullptr;
+                const double x = strtod(v, &end);
+                v = *end == ',' ? end + 1 : end;
+                d.split = d.host_bytes > 0 ? std::max(x, 0.0) : 0.0;
+                split_sum += d.split;
+            }
+        }
         if (split_sum == 0.0) {
             // the devices do not report their free memory
             for (device & d : devices) {
