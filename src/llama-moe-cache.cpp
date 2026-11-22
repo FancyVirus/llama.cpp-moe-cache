@@ -399,7 +399,7 @@ struct llama_moe_cache::impl {
     std::vector<uint32_t> prof;
 
     // direct uploads: misses are read from the model files without buffering into pinned staging memory and uploaded from
-    // there, instead of faulting the mmap pages in (and through the page cache); LLAMA_MOE_CACHE_DIRECT=0 disables it
+    // there, instead of faulting the mmap pages in (and through the page cache); opt-in with LLAMA_MOE_CACHE_DIRECT=1
     struct staging {
         ggml_backend_buffer_ptr buf;
         uint8_t * base = nullptr; // 4096-aligned
@@ -476,8 +476,9 @@ struct llama_moe_cache::impl {
     }
 
     void init_direct() {
+        // opt-in: i10 measured it slower (session -22%), unbuffered reads skip experts the page cache already holds
         const char * env = getenv("LLAMA_MOE_CACHE_DIRECT");
-        if (env != nullptr && strcmp(env, "0") == 0) {
+        if (env == nullptr || strcmp(env, "1") != 0) {
             return;
         }
         const ggml_tensor * probe = nullptr;
