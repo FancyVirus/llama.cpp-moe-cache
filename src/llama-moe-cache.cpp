@@ -749,6 +749,32 @@ struct llama_moe_cache::impl {
             return;
         }
         const int64_t t_start = ggml_time_us();
+
+        // seed the CRF of every profiled expert with its steady-state value for its use frequency, so the prefilled slots
+        // rank by profile (classes by count) instead of all starting at CRF 1 in class 0, and profiled misses outrank one-offs
+        const float crf_max = 1.0f/(1.0f - std::exp2(-1.0f/moe_cache_lru::crf_half_life));
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            for (int32_t il : g.layers) {
+                uint64_t sum = 0;
+                for (int32_t e = 0; e < n_expert_model; ++e) {
+                    sum += cnt[(size_t) il*n_expert_model + e];
+                }
+                if (sum == 0) {
+                    continue;
+                }
+                for (int32_t e = 0; e < n_expert_model; ++e) {
+                    if (const uint32_t c = cnt[(size_t) il*n_expert_model + e]; c > 0) {
+                        const int32_t key = g.lru.make_key(il, e);
+                        g.lru.crf[key]      = crf_max*(float) c*(float) n_expert_used/(float) sum;
+                        g.lru.last_use[key] = 0;
+                    }
+                }
+            }
+        }
+
         struct cand { uint32_t c; int32_t il; int32_t e; };
         auto by_count = [](const cand & a, const cand & b) { return a.c != b.c ? a.c > b.c : (a.il != b.il ? a.il < b.il : a.e < b.e); };
         std::vector<cand> rest;
