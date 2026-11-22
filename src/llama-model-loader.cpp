@@ -1830,6 +1830,10 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                // a device copy: its host pages are not read again, so give that RAM back to the page cache now
+                if (!lazy.has(cur) && !ggml_backend_buffer_is_host(cur->buffer)) {
+                    llama_evict({ { data, n_size } });
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
