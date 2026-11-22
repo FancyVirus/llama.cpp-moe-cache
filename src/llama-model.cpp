@@ -2120,7 +2120,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             total += f->size();
         }
         const size_t phys = llama_physical_memory();
-        if (phys > 0 && total > phys) {
+        // opt-in with a MoE cache profile: on its own the skip measured no better (i05: steady -24%, cold +1%)
+        const char * prof_in = getenv("LLAMA_MOE_CACHE_PROFILE_IN");
+        if (prof_in != nullptr && *prof_in != '\0' && phys > 0 && total > phys) {
             prefetch_all = false;
             LLAMA_LOG_INFO("%s: model files (%.1f GiB) exceed physical memory (%.1f GiB), not prefetching the whole mapping\n",
                 __func__, total/1073741824.0, phys/1073741824.0);
