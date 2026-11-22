@@ -1161,3 +1161,17 @@ void llama_evict(const llama_memory_ranges & mr) {
     GGML_UNUSED(mr);
 #endif
 }
+
+size_t llama_physical_memory() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? (size_t) ms.ullTotalPhys : 0;
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long psize = sysconf(_SC_PAGESIZE);
+    return pages > 0 && psize > 0 ? (size_t) pages*(size_t) psize : 0;
+#else
+    return 0;
+#endif
+}

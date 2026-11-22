@@ -15,6 +15,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
+#include <string>
 #include <vector>
 
 namespace {
@@ -392,6 +393,11 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
+    // use counts of each (layer, expert) in generation-sized ubatches; LLAMA_MOE_CACHE_PROFILE_OUT accumulates them into a
+    // file at exit, LLAMA_MOE_CACHE_PROFILE_IN prefills the cache (and warms RAM) from such a file at load
+    int32_t n_expert_model = 0;
+    std::vector<uint32_t> prof;
+
     // slot maps in host memory
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
@@ -419,6 +425,9 @@ struct llama_moe_cache::impl {
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
+
+        n_expert_model = (int32_t) model.hparams.n_expert;
+        prof.assign((size_t) model.layers.size()*n_expert_model, 0);
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
         for (size_t il = 0; il < model.layers.size(); ++il) {
@@ -635,6 +644,11 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        if (!no_alloc) {
+            if (const char * path = getenv("LLAMA_MOE_CACHE_PROFILE_IN"); path != nullptr && *path != '\0') {
+                prefill(path);
+            }
+        }
     }
 
     // the device that caches layer il
@@ -680,7 +694,143 @@ struct llama_moe_cache::impl {
         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
     }
 
+    static bool read_profile(const char * path, uint32_t n_layer, uint32_t n_expert, std::vector<uint32_t> & cnt) {
+        FILE * f = fopen(path, "rb");
+        if (f == nullptr) {
+            return false;
+        }
+        char magic[4];
+        uint32_t nl = 0, ne = 0;
+        bool ok = fread(magic, 1, 4, f) == 4 && memcmp(magic, "MCP1", 4) == 0 &&
+                  fread(&nl, sizeof(nl), 1, f) == 1 && fread(&ne, sizeof(ne), 1, f) == 1 && nl == n_layer && ne == n_expert;
+        if (ok) {
+            cnt.assign((size_t) nl*ne, 0);
+            ok = fread(cnt.data(), sizeof(uint32_t), cnt.size(), f) == cnt.size();
+        }
+        fclose(f);
+        return ok;
+    }
+
+    void save_profile(const char * path) const {
+        std::vector<uint32_t> cnt;
+        if (!read_profile(path, (uint32_t) layers.size(), (uint32_t) n_expert_model, cnt)) {
+            cnt.assign(prof.size(), 0);
+        }
+        uint64_t added = 0;
+        for (size_t i = 0; i < prof.size(); ++i) {
+            cnt[i] += prof[i];
+            added  += prof[i];
+        }
+        if (added == 0) {
+            return;
+        }
+        const std::string tmp = std::string(path) + ".tmp";
+        FILE * f = fopen(tmp.c_str(), "wb");
+        if (f == nullptr) {
+            LLAMA_LOG_WARN("llama_moe_cache: cannot write the profile %s\n", tmp.c_str());
+            return;
+        }
+        const uint32_t hdr[2] = { (uint32_t) layers.size(), (uint32_t) n_expert_model };
+        const bool ok = fwrite("MCP1", 1, 4, f) == 4 && fwrite(hdr, sizeof(uint32_t), 2, f) == 2 &&
+                        fwrite(cnt.data(), sizeof(uint32_t), cnt.size(), f) == cnt.size();
+        fclose(f);
+        if (ok) {
+            std::remove(path);
+            std::rename(tmp.c_str(), path);
+            LLAMA_LOG_INFO("llama_moe_cache: profile %s: +%llu expert uses\n", path, (unsigned long long) added);
+        }
+    }
+
+    // fill each group's slots with its most used experts of the profile, then warm RAM with the next most used ones
+    void prefill(const char * path) {
+        std::vector<uint32_t> cnt;
+        if (!read_profile(path, (uint32_t) layers.size(), (uint32_t) n_expert_model, cnt)) {
+            LLAMA_LOG_WARN("llama_moe_cache: no usable profile %s, not prefilling\n", path);
+            return;
+        }
+        const int64_t t_start = ggml_time_us();
+        struct cand { uint32_t c; int32_t il; int32_t e; };
+        auto by_count = [](const cand & a, const cand & b) { return a.c != b.c ? a.c > b.c : (a.il != b.il ? a.il < b.il : a.e < b.e); };
+        std::vector<cand> rest;
+        size_t n_up = 0, bytes_up = 0;
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            std::vector<cand> cs;
+            for (int32_t il : g.layers) {
+                for (int32_t e = 0; e < n_expert_model; ++e) {
+                    if (const uint32_t c = cnt[(size_t) il*n_expert_model + e]; c > 0) {
+                        cs.push_back({ c, il, e });
+                    }
+                }
+            }
+            std::sort(cs.begin(), cs.end(), by_count);
+            const size_t n_take = std::min(cs.size(), (size_t) g.n_slots);
+            rest.insert(rest.end(), cs.begin() + n_take, cs.end());
+            std::vector<std::vector<int32_t>> sel(layers.size());
+            for (size_t i = 0; i < n_take; ++i) {
+                sel[cs[i].il].push_back(cs[i].e);
+            }
+            for (int32_t il : g.layers) {
+                if (sel[il].empty()) {
+                    continue;
+                }
+                size_t n_hit = 0;
+                auto no_cpu = [](size_t) { return (size_t) 0; };
+                if (!g.lru.plan(il, sel[il].data(), sel[il].size(), 1, (int32_t) sel[il].size(), n_zero, no_cpu, fills, cpu, n_hit)) {
+                    continue;
+                }
+                const layer & l = layers[il];
+                llama_memory_ranges mr;
+                for (const ggml_tensor * w : l.experts) {
+                    for (const auto & f : fills) {
+                        mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*w->nb[2], w->nb[2] });
+                    }
+                }
+                llama_prefetch(mr);
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    const size_t sz = w->nb[2];
+                    for (const auto & f : fills) {
+                        ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + (size_t) f.expert*sz, (size_t) f.slot*sz, sz);
+                        bytes_up += sz;
+                    }
+                }
+                n_up += fills.size();
+                llama_evict(mr);
+            }
+        }
+        size_t ram_budget = (size_t) 12288 << 20;
+        if (const char * v = getenv("LLAMA_MOE_CACHE_PREFILL_RAM_MIB"); v != nullptr && *v != '\0') {
+            ram_budget = (size_t) std::max(0LL, atoll(v)) << 20;
+        }
+        std::sort(rest.begin(), rest.end(), by_count);
+        llama_memory_ranges mr;
+        size_t bytes_ram = 0;
+        for (const cand & c : rest) {
+            const layer & l = layers[c.il];
+            size_t sz = 0;
+            for (const ggml_tensor * w : l.experts) {
+                sz += w->nb[2];
+            }
+            if (bytes_ram + sz > ram_budget) {
+                break;
+            }
+            for (const ggml_tensor * w : l.experts) {
+                mr.push_back({ (const uint8_t *) w->data + (size_t) c.e*w->nb[2], w->nb[2] });
+            }
+            bytes_ram += sz;
+        }
+        llama_prefetch(std::move(mr));
+        LLAMA_LOG_INFO("llama_moe_cache: prefilled %zu experts (%.0f MiB) into VRAM and prefetched %.0f MiB into RAM from %s in %.1f s\n",
+            n_up, bytes_up/1048576.0, bytes_ram/1048576.0, path, (ggml_time_us() - t_start)/1e6);
+    }
+
     ~impl() {
+        if (const char * path = getenv("LLAMA_MOE_CACHE_PROFILE_OUT"); path != nullptr && *path != '\0') {
+            save_profile(path);
+        }
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
@@ -873,6 +1023,12 @@ struct llama_moe_cache::impl {
                 for (const auto & f : fills) { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
             }
             llama_evict(mr);
+        }
+
+        if (ids.size() <= (size_t) 8*n_expert_used) {
+            for (int32_t e : g.lru.uniq) {
+                prof[(size_t) il*n_expert_model + e]++;
+            }
         }
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;

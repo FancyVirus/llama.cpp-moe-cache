@@ -92,3 +92,6 @@ void llama_prefetch(llama_memory_ranges mr);
 // Drop the host pages fully inside these ranges from the process working set (Windows: to the standby list).
 // The mapping stays valid; a later touch faults the pages back in. No-op elsewhere.
 void llama_evict(const llama_memory_ranges & mr);
+
+// Installed physical memory in bytes, 0 if unknown.
+size_t llama_physical_memory();

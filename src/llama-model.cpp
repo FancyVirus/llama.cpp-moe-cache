@@ -2112,7 +2112,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // prefetching a model larger than RAM reads it all and keeps an arbitrary part: skip it, the MoE cache prefills by use
+    bool prefetch_all = true;
+    {
+        size_t total = 0;
+        for (const auto & f : ml.files) {
+            total += f->size();
+        }
+        const size_t phys = llama_physical_memory();
+        if (phys > 0 && total > phys) {
+            prefetch_all = false;
+            LLAMA_LOG_INFO("%s: model files (%.1f GiB) exceed physical memory (%.1f GiB), not prefetching the whole mapping\n",
+                __func__, total/1073741824.0, phys/1073741824.0);
+        }
+    }
+    ml.init_mappings(prefetch_all, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
