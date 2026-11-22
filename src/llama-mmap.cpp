@@ -701,6 +701,57 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 }
 #endif
 
+#if defined(_WIN32)
+#include <mutex>
+#include <string>
+// mapped model files by view address, for unbuffered direct reads (see llama_direct_read)
+namespace {
+struct llama_direct_file {
+    const uint8_t * addr;
+    size_t          size;
+    std::wstring    path;
+    HANDLE          h = INVALID_HANDLE_VALUE;
+};
+std::mutex                     g_direct_mu;
+std::vector<llama_direct_file> g_direct;
+}
+
+static void llama_direct_register(const void * addr, size_t size, HANDLE hFile) {
+    std::wstring buf(32768, L'\0');
+    const DWORD n = GetFinalPathNameByHandleW(hFile, buf.data(), (DWORD) buf.size(), FILE_NAME_NORMALIZED);
+    if (n == 0 || n >= buf.size()) {
+        return;
+    }
+    buf.resize(n);
+    std::lock_guard<std::mutex> lock(g_direct_mu);
+    g_direct.push_back({ (const uint8_t *) addr, size, std::move(buf) });
+}
+
+static void llama_direct_unregister(const void * addr) {
+    std::lock_guard<std::mutex> lock(g_direct_mu);
+    for (size_t i = 0; i < g_direct.size(); ++i) {
+        if (g_direct[i].addr == addr) {
+            if (g_direct[i].h != INVALID_HANDLE_VALUE) {
+                CloseHandle(g_direct[i].h);
+            }
+            g_direct.erase(g_direct.begin() + i);
+            return;
+        }
+    }
+}
+
+// the caller holds g_direct_mu
+static llama_direct_file * llama_direct_find(const void * p, size_t size) {
+    const uint8_t * q = (const uint8_t *) p;
+    for (auto & f : g_direct) {
+        if (q >= f.addr && q + size <= f.addr + f.size) {
+            return &f;
+        }
+    }
+    return nullptr;
+}
+#endif
+
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
@@ -834,6 +885,8 @@ struct llama_mmap::impl {
             throw std::runtime_error(format("MapViewOfFile failed: %s", llama_format_win_err(error).c_str()));
         }
 
+        llama_direct_register(addr, size, hFile);
+
         if (prefetch > 0) {
 #if _WIN32_WINNT >= 0x602
             BOOL (WINAPI *pPrefetchVirtualMemory) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
@@ -869,6 +922,7 @@ struct llama_mmap::impl {
     ~impl() {
         if (hMapping) {
             if (addr) {
+                llama_direct_unregister(addr);
                 if (!UnmapViewOfFile(addr)) {
                     LLAMA_LOG_WARN("warning: UnmapViewOfFile failed: %s\n",
                             llama_format_win_err(GetLastError()).c_str());
@@ -1173,5 +1227,93 @@ size_t llama_physical_memory() {
     return pages > 0 && psize > 0 ? (size_t) pages*(size_t) psize : 0;
 #else
     return 0;
+#endif
+}
+
+size_t llama_direct_span(size_t size) {
+    return size + 2*4096;
+}
+
+bool llama_direct_available(const void * src) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(g_direct_mu);
+    return llama_direct_find(src, 1) != nullptr;
+#else
+    GGML_UNUSED(src);
+    return false;
+#endif
+}
+
+bool llama_direct_read(std::vector<llama_direct_op> & ops) {
+#if defined(_WIN32)
+    constexpr size_t A = 4096; // sector alignment for FILE_FLAG_NO_BUFFERING
+    struct req {
+        HANDLE     h;
+        size_t     skip;  // bytes before src in the aligned read
+        size_t     need;  // bytes that must arrive
+        OVERLAPPED ov;
+        bool       issued;
+    };
+    std::vector<req> reqs(ops.size());
+    {
+        std::lock_guard<std::mutex> lock(g_direct_mu);
+        for (size_t i = 0; i < ops.size(); ++i) {
+            llama_direct_file * f = llama_direct_find(ops[i].src, ops[i].size);
+            if (f == nullptr || ((uintptr_t) ops[i].buf % A) != 0) {
+                return false;
+            }
+            if (f->h == INVALID_HANDLE_VALUE) {
+                f->h = CreateFileW(f->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, NULL);
+                if (f->h == INVALID_HANDLE_VALUE) {
+                    LLAMA_LOG_WARN("llama_direct_read: CreateFileW failed: %s\n", llama_format_win_err(GetLastError()).c_str());
+                    return false;
+                }
+            }
+            const size_t off = (size_t) ((const uint8_t *) ops[i].src - f->addr);
+            reqs[i].h    = f->h;
+            reqs[i].skip = off % A;
+            reqs[i].need = reqs[i].skip + ops[i].size;
+            memset(&reqs[i].ov, 0, sizeof(OVERLAPPED));
+            const uint64_t a0 = off - reqs[i].skip;
+            reqs[i].ov.Offset     = (DWORD) (a0 & 0xffffffffu);
+            reqs[i].ov.OffsetHigh = (DWORD) (a0 >> 32);
+            reqs[i].issued = false;
+        }
+    }
+    bool ok = true;
+    for (size_t i = 0; i < ops.size() && ok; ++i) {
+        req & r = reqs[i];
+        r.ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (r.ov.hEvent == NULL) {
+            ok = false;
+            break;
+        }
+        const DWORD len = (DWORD) ((r.need + A - 1)/A*A);
+        if (!ReadFile(r.h, ops[i].buf, len, NULL, &r.ov) && GetLastError() != ERROR_IO_PENDING) {
+            LLAMA_LOG_WARN("llama_direct_read: ReadFile failed: %s\n", llama_format_win_err(GetLastError()).c_str());
+            CloseHandle(r.ov.hEvent);
+            ok = false;
+            break;
+        }
+        r.issued = true;
+    }
+    // wait for every issued read, even after a failure, so no read lands in a buffer the caller reuses
+    for (size_t i = 0; i < ops.size(); ++i) {
+        req & r = reqs[i];
+        if (!r.issued) {
+            continue;
+        }
+        DWORD got = 0;
+        if (!GetOverlappedResult(r.h, &r.ov, &got, TRUE) || got < r.need) {
+            ok = false;
+        }
+        CloseHandle(r.ov.hEvent);
+        ops[i].data = ops[i].buf + r.skip;
+    }
+    return ok;
+#else
+    GGML_UNUSED(ops);
+    return false;
 #endif
 }

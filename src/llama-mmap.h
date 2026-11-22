@@ -95,3 +95,16 @@ void llama_evict(const llama_memory_ranges & mr);
 
 // Installed physical memory in bytes, 0 if unknown.
 size_t llama_physical_memory();
+
+// Unbuffered direct reads of byte ranges of mapped model files, bypassing the page cache (Windows only).
+// src is an address inside a llama_mmap view; buf must be 4096-aligned with room for llama_direct_span(size) bytes.
+// On success data points at the bytes of src inside buf.
+struct llama_direct_op {
+    const void    * src;
+    size_t          size;
+    uint8_t       * buf;
+    const uint8_t * data = nullptr;
+};
+size_t llama_direct_span(size_t size);
+bool   llama_direct_available(const void * src);
+bool   llama_direct_read(std::vector<llama_direct_op> & ops);

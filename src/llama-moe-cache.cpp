@@ -398,6 +398,125 @@ struct llama_moe_cache::impl {
     int32_t n_expert_model = 0;
     std::vector<uint32_t> prof;
 
+    // direct uploads: misses are read from the model files without buffering into pinned staging memory and uploaded from
+    // there, instead of faulting the mmap pages in (and through the page cache); LLAMA_MOE_CACHE_DIRECT=0 disables it
+    struct staging {
+        ggml_backend_buffer_ptr buf;
+        uint8_t * base = nullptr; // 4096-aligned
+        size_t    cap  = 0;
+    };
+    bool direct = false;
+    std::vector<staging> stagings; // per device
+    std::vector<llama_direct_op> dops;
+    struct dst_of { ggml_tensor * bank; size_t off; size_t size; };
+    std::vector<dst_of> ddsts;
+
+    // reads the fills of layer l from disk into the device's staging and uploads them to the banks of g
+    // async: the next copy() on this backend synchronizes before the staging is reused; returns false if direct reads fail
+    bool upload_direct(group & g, const layer & l, ggml_backend_t backend, bool async, size_t & bytes) {
+        staging & st = stagings[g.id];
+        size_t used = 0;
+        dops.clear();
+        ddsts.clear();
+        auto flush = [&]() -> bool {
+            if (dops.empty()) {
+                return true;
+            }
+            if (!llama_direct_read(dops)) {
+                return false;
+            }
+            for (size_t k = 0; k < dops.size(); ++k) {
+                if (async) {
+                    ggml_backend_tensor_set_async(backend, ddsts[k].bank, dops[k].data, ddsts[k].off, ddsts[k].size);
+                } else {
+                    ggml_backend_tensor_set(ddsts[k].bank, dops[k].data, ddsts[k].off, ddsts[k].size);
+                }
+                bytes += ddsts[k].size;
+            }
+            if (async) {
+                ggml_backend_synchronize(backend); // the staging is reused by the next batch
+            }
+            dops.clear();
+            ddsts.clear();
+            used = 0;
+            return true;
+        };
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            const ggml_tensor * w  = l.experts[ip];
+            const size_t        sz = w->nb[2];
+            const size_t span = GGML_PAD(llama_direct_span(sz), 4096);
+            if (span > st.cap) {
+                return false;
+            }
+            for (const auto & f : fills) {
+                if (used + span > st.cap && !flush()) {
+                    return false;
+                }
+                dops.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz, st.base + used });
+                ddsts.push_back({ g.banks[ip], (size_t) f.slot*sz, sz });
+                used += span;
+            }
+        }
+        // the last batch stays in flight when async: the next copy() synchronizes this backend before reusing the staging
+        if (dops.empty()) {
+            return true;
+        }
+        if (!llama_direct_read(dops)) {
+            return false;
+        }
+        for (size_t k = 0; k < dops.size(); ++k) {
+            if (async) {
+                ggml_backend_tensor_set_async(backend, ddsts[k].bank, dops[k].data, ddsts[k].off, ddsts[k].size);
+            } else {
+                ggml_backend_tensor_set(ddsts[k].bank, dops[k].data, ddsts[k].off, ddsts[k].size);
+            }
+            bytes += ddsts[k].size;
+        }
+        return true;
+    }
+
+    void init_direct() {
+        const char * env = getenv("LLAMA_MOE_CACHE_DIRECT");
+        if (env != nullptr && strcmp(env, "0") == 0) {
+            return;
+        }
+        const ggml_tensor * probe = nullptr;
+        for (const group & g : groups) {
+            if (g.n_slots > 0) {
+                probe = layers[g.layers[0]].experts[0];
+                break;
+            }
+        }
+        if (probe == nullptr || !llama_direct_available(probe->data)) {
+            return;
+        }
+        size_t cap = (size_t) 64 << 20;
+        if (const char * v = getenv("LLAMA_MOE_CACHE_STAGING_MIB"); v != nullptr && *v != '\0') {
+            cap = (size_t) std::max(8LL, atoll(v)) << 20;
+        }
+        stagings.resize(devices.size());
+        for (size_t id = 0; id < devices.size(); ++id) {
+            if (!devices[id].buf) {
+                continue;
+            }
+            ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[id].backend));
+            if (hbt == nullptr) {
+                stagings.clear();
+                return;
+            }
+            stagings[id].buf.reset(ggml_backend_buft_alloc_buffer(hbt, cap + 4096));
+            if (!stagings[id].buf) {
+                stagings.clear();
+                return;
+            }
+            uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(stagings[id].buf.get());
+            stagings[id].base = (uint8_t *) GGML_PAD((uintptr_t) base, 4096);
+            stagings[id].cap  = cap;
+        }
+        direct = true;
+        LLAMA_LOG_INFO("llama_moe_cache: direct unbuffered uploads through %zu MiB pinned staging per GPU\n", cap >> 20);
+    }
+
     // slot maps in host memory
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
@@ -656,6 +775,7 @@ struct llama_moe_cache::impl {
             }
         }
         if (!no_alloc) {
+            init_direct();
             if (const char * path = getenv("LLAMA_MOE_CACHE_PROFILE_IN"); path != nullptr && *path != '\0') {
                 prefill(path);
             }
@@ -819,6 +939,14 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 const layer & l = layers[il];
+                if (direct) {
+                    size_t b = 0;
+                    if (upload_direct(g, l, devices[g.id].backend, false, b)) {
+                        bytes_up += b;
+                        n_up += fills.size();
+                        continue;
+                    }
+                }
                 llama_memory_ranges mr;
                 for (const ggml_tensor * w : l.experts) {
                     for (const auto & f : fills) {
@@ -1022,12 +1150,14 @@ struct llama_moe_cache::impl {
 
         // prefetch the host pages of every expert this layer still reads from the mmap (uploads and CPU misses) in one
         // call: large concurrent reads instead of single-thread 4K faults inside the uploads and the CPU matmul
-        if (!fills.empty() || !cpu.empty()) {
+        if ((!direct && !fills.empty()) || !cpu.empty()) {
             llama_memory_ranges mr;
             mr.reserve(l.experts.size()*(fills.size() + cpu.size()));
             for (const ggml_tensor * w : l.experts) {
                 const size_t sz = w->nb[2];
-                for (const auto & f : fills) { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
+                if (!direct) {
+                    for (const auto & f : fills) { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
+                }
                 for (const auto & f : cpu)   { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
             }
             llama_prefetch(std::move(mr));
@@ -1035,7 +1165,15 @@ struct llama_moe_cache::impl {
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+        bool uploaded = false;
+        if (direct && !fills.empty()) {
+            uploaded = upload_direct(g, l, backend, true, bytes);
+            if (!uploaded) {
+                bytes = 0;
+                ggml_backend_synchronize(backend);
+            }
+        }
+        for (size_t ip = 0; ip < l.experts.size() && !uploaded; ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
@@ -1052,7 +1190,7 @@ struct llama_moe_cache::impl {
 
         // the uploaded experts now live in VRAM: drop their host pages so RAM holds the CPU-side experts instead of duplicates
         // (cudaMemcpyAsync from pageable memory has copied to staging before returning; a re-touch just faults back in)
-        if (!fills.empty()) {
+        if (!fills.empty() && !uploaded) {
             llama_memory_ranges mr;
             mr.reserve(l.experts.size()*fills.size());
             for (const ggml_tensor * w : l.experts) {
