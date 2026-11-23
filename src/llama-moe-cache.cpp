@@ -9,6 +9,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -375,6 +376,18 @@ struct llama_moe_cache::impl {
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
+
+    // LLAMA_MOE_CACHE_TIMERS=1: wall time of each step of copy(), per ubatch, logged at exit (i12.1 measurement build)
+    // between = from the end of one layer's copy() to the start of the next layer's in the same ubatch: the CPU part of
+    // the graph (CPU-miss matmuls) plus scheduling; sync = waiting for the GPU to finish everything up to the router
+    struct timers {
+        double scan = 0, sync = 0, plan = 0, prefetch = 0, upload = 0, evict = 0, between = 0; // seconds
+        size_t ubatches = 0, layers = 0, prefetch_bytes = 0;
+    };
+    const bool timing = [] { const char * v = getenv("LLAMA_MOE_CACHE_TIMERS"); return v != nullptr && atoi(v) != 0; }();
+    timers tm_small, tm_large;
+    int32_t tm_last_il = -1;
+    std::chrono::steady_clock::time_point tm_last_exit;
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1089,6 +1102,17 @@ struct llama_moe_cache::impl {
         const int32_t il      = it->second.first;
         const bool    has_cpu = it->second.second;
         layer & l = layers[il];
+
+        using clk = std::chrono::steady_clock;
+        const clk::time_point t_entry = timing ? clk::now() : clk::time_point();
+        clk::time_point t_mark = t_entry;
+        auto lap = [&](double & acc) {
+            if (timing) {
+                const clk::time_point t = clk::now();
+                acc += std::chrono::duration<double>(t - t_mark).count();
+                t_mark = t;
+            }
+        };
         group & g = groups[l.ig];
 
         GGML_ASSERT(backend == devices[g.id].backend);
@@ -1118,9 +1142,21 @@ struct llama_moe_cache::impl {
 
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
 
+        timers & tm = sel->src[0]->ne[1] <= 8 ? tm_small : tm_large;
+        if (timing) {
+            if (tm_last_il >= 0 && il > tm_last_il) {
+                tm.between += std::chrono::duration<double>(t_entry - tm_last_exit).count();
+            } else {
+                tm.ubatches++;
+            }
+            tm.layers++;
+        }
+        lap(tm.scan);
+
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+        lap(tm.sync);
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -1148,6 +1184,7 @@ struct llama_moe_cache::impl {
                 l.cpu_experts.push_back(f.expert);
             }
         }
+        lap(tm.plan);
 
         // prefetch the host pages of every expert this layer still reads from the mmap (uploads and CPU misses) in one
         // call: large concurrent reads instead of single-thread 4K faults inside the uploads and the CPU matmul
@@ -1161,8 +1198,12 @@ struct llama_moe_cache::impl {
                 }
                 for (const auto & f : cpu)   { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
             }
+            if (timing) {
+                for (const auto & r : mr) { tm.prefetch_bytes += r.size; }
+            }
             llama_prefetch(std::move(mr));
         }
+        lap(tm.prefetch);
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
@@ -1188,6 +1229,7 @@ struct llama_moe_cache::impl {
                 i += n;
             }
         }
+        lap(tm.upload);
 
         // the uploaded experts now live in VRAM: drop their host pages so RAM holds the CPU-side experts instead of duplicates
         // (cudaMemcpyAsync from pageable memory has copied to staging before returning; a re-touch just faults back in)
@@ -1200,6 +1242,7 @@ struct llama_moe_cache::impl {
             }
             llama_evict(mr);
         }
+        lap(tm.evict);
 
         if (ids.size() <= (size_t) 8*n_expert_used) {
             for (int32_t e : g.lru.uniq) {
@@ -1215,6 +1258,11 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+
+        if (timing) {
+            tm_last_il   = il;
+            tm_last_exit = clk::now();
+        }
 
         return true;
     }
@@ -1233,6 +1281,18 @@ struct llama_moe_cache::impl {
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
+        auto log_tm = [](const char * name, const timers & t) {
+            if (t.ubatches == 0) {
+                return;
+            }
+            const double k = 1000.0/t.ubatches; // ms per ubatch
+            LLAMA_LOG_INFO("llama_moe_cache: timers %s: %zu ubatches, %zu layer lookups; ms per ubatch: scan %.2f, sync %.2f, plan %.2f, "
+                "prefetch %.2f, upload %.2f, evict %.2f, between %.2f, sum %.2f; prefetched %.2f MiB per ubatch\n",
+                name, t.ubatches, t.layers, t.scan*k, t.sync*k, t.plan*k, t.prefetch*k, t.upload*k, t.evict*k, t.between*k,
+                (t.scan + t.sync + t.plan + t.prefetch + t.upload + t.evict + t.between)*k, t.prefetch_bytes/1048576.0/t.ubatches);
+        };
+        log_tm("ubatch <= 8", tm_small);
+        log_tm("ubatch  > 8", tm_large);
     }
 };
 
