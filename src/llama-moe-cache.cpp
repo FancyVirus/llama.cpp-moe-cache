@@ -18,6 +18,10 @@
 #include <unordered_map>
 #include <string>
 #include <vector>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 namespace {
 
@@ -388,6 +392,68 @@ struct llama_moe_cache::impl {
     timers tm_small, tm_large;
     int32_t tm_last_il = -1;
     std::chrono::steady_clock::time_point tm_last_exit;
+
+    // i14: one I/O worker for the CPU-miss prefetch and the evict of uploaded experts in generation-sized ubatches
+    // (LLAMA_MOE_CACHE_ASYNC=0 keeps both synchronous, as i12)
+    const bool async_io = [] { const char * v = getenv("LLAMA_MOE_CACHE_ASYNC"); return v == nullptr || atoi(v) != 0; }();
+    struct io_job {
+        bool evict;
+        llama_memory_ranges mr;
+    };
+    std::thread             io_thread;
+    std::mutex              io_mutex;
+    std::condition_variable io_cv;
+    std::deque<io_job>      io_jobs;
+    bool                    io_stop = false;
+    double                  io_prefetch_s = 0, io_evict_s = 0; // worker-side time, under io_mutex
+    size_t                  io_n_prefetch = 0, io_n_evict = 0;
+
+    void worker_push(bool evict, llama_memory_ranges && mr) {
+        {
+            std::lock_guard<std::mutex> lock(io_mutex);
+            if (!io_thread.joinable()) {
+                io_thread = std::thread([this] { worker_loop(); });
+            }
+            io_jobs.push_back({ evict, std::move(mr) });
+        }
+        io_cv.notify_one();
+    }
+
+    void worker_loop() {
+        for (;;) {
+            io_job job;
+            {
+                std::unique_lock<std::mutex> lock(io_mutex);
+                io_cv.wait(lock, [this] { return io_stop || !io_jobs.empty(); });
+                if (io_jobs.empty()) {
+                    return; // stop requested and the queue is drained
+                }
+                job = std::move(io_jobs.front());
+                io_jobs.pop_front();
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            if (job.evict) {
+                llama_evict(job.mr);
+            } else {
+                llama_prefetch(std::move(job.mr));
+            }
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::lock_guard<std::mutex> lock(io_mutex);
+            (job.evict ? io_evict_s : io_prefetch_s) += dt;
+            (job.evict ? io_n_evict : io_n_prefetch)++;
+        }
+    }
+
+    void worker_stop() {
+        {
+            std::lock_guard<std::mutex> lock(io_mutex);
+            io_stop = true;
+        }
+        io_cv.notify_one();
+        if (io_thread.joinable()) {
+            io_thread.join();
+        }
+    }
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1007,6 +1073,7 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        worker_stop(); // drains the queue first, so no range is touched after the cache is gone
         if (const char * path = getenv("LLAMA_MOE_CACHE_PROFILE_OUT"); path != nullptr && *path != '\0') {
             save_profile(path);
         }
@@ -1188,20 +1255,29 @@ struct llama_moe_cache::impl {
 
         // prefetch the host pages of every expert this layer still reads from the mmap (uploads and CPU misses) in one
         // call: large concurrent reads instead of single-thread 4K faults inside the uploads and the CPU matmul
+        // i14: in generation-sized ubatches the CPU-miss ranges go to the worker first (the matmul waits on in-flight pages
+        // instead of the whole read blocking here); the upload ranges stay synchronous so the uploads never take 4K faults
+        const bool to_worker = async_io && sel->src[0]->ne[1] <= 8;
         if ((!direct && !fills.empty()) || !cpu.empty()) {
-            llama_memory_ranges mr;
+            llama_memory_ranges mr, mr_cpu;
             mr.reserve(l.experts.size()*(fills.size() + cpu.size()));
             for (const ggml_tensor * w : l.experts) {
                 const size_t sz = w->nb[2];
                 if (!direct) {
                     for (const auto & f : fills) { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
                 }
-                for (const auto & f : cpu)   { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
+                for (const auto & f : cpu)   { (to_worker ? mr_cpu : mr).push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
             }
             if (timing) {
-                for (const auto & r : mr) { tm.prefetch_bytes += r.size; }
+                for (const auto & r : mr)     { tm.prefetch_bytes += r.size; }
+                for (const auto & r : mr_cpu) { tm.prefetch_bytes += r.size; }
             }
-            llama_prefetch(std::move(mr));
+            if (!mr_cpu.empty()) {
+                worker_push(false, std::move(mr_cpu));
+            }
+            if (!mr.empty()) {
+                llama_prefetch(std::move(mr));
+            }
         }
         lap(tm.prefetch);
 
@@ -1240,7 +1316,11 @@ struct llama_moe_cache::impl {
                 const size_t sz = w->nb[2];
                 for (const auto & f : fills) { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
             }
-            llama_evict(mr);
+            if (to_worker) {
+                worker_push(true, std::move(mr));
+            } else {
+                llama_evict(mr);
+            }
         }
         lap(tm.evict);
 
@@ -1293,6 +1373,10 @@ struct llama_moe_cache::impl {
         };
         log_tm("ubatch <= 8", tm_small);
         log_tm("ubatch  > 8", tm_large);
+        if (timing && tm_small.ubatches > 0 && (io_n_prefetch > 0 || io_n_evict > 0)) {
+            LLAMA_LOG_INFO("llama_moe_cache: timers io worker: %zu prefetch jobs, %zu evict jobs; ms per ubatch <= 8: prefetch %.2f, evict %.2f\n",
+                io_n_prefetch, io_n_evict, io_prefetch_s*1000.0/tm_small.ubatches, io_evict_s*1000.0/tm_small.ubatches);
+        }
     }
 };
 
