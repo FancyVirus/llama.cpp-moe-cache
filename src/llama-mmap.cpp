@@ -31,6 +31,7 @@
     #endif
     #include <malloc.h>
     #include <windows.h>
+    #include <psapi.h>
     #include <io.h>
 #endif
 
@@ -1213,6 +1214,15 @@ void llama_evict(const llama_memory_ranges & mr) {
     }
 #else
     GGML_UNUSED(mr);
+#endif
+}
+
+size_t llama_page_fault_count() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc;
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) ? (size_t) pmc.PageFaultCount : 0;
+#else
+    return 0;
 #endif
 }
 

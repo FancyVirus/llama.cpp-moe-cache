@@ -96,6 +96,9 @@ void llama_evict(const llama_memory_ranges & mr);
 // Installed physical memory in bytes, 0 if unknown.
 size_t llama_physical_memory();
 
+// Page faults (soft + hard) of this process so far, 0 if unknown (Windows only).
+size_t llama_page_fault_count();
+
 // Unbuffered direct reads of byte ranges of mapped model files, bypassing the page cache (Windows only).
 // src is an address inside a llama_mmap view; buf must be 4096-aligned with room for llama_direct_span(size) bytes.
 // On success data points at the bytes of src inside buf.

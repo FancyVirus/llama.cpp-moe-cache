@@ -387,7 +387,9 @@ struct llama_moe_cache::impl {
     struct timers {
         double scan = 0, sync = 0, plan = 0, prefetch = 0, upload = 0, evict = 0, between = 0; // seconds
         size_t ubatches = 0, layers = 0, prefetch_bytes = 0;
+        size_t faults = 0; // i14.1: process page faults (soft + hard) between consecutive copy() calls, charged to this bucket
     };
+    size_t tm_last_faults = 0;
     const bool timing = [] { const char * v = getenv("LLAMA_MOE_CACHE_TIMERS"); return v != nullptr && atoi(v) != 0; }();
     timers tm_small, tm_large;
     int32_t tm_last_il = -1;
@@ -1217,6 +1219,11 @@ struct llama_moe_cache::impl {
                 tm.ubatches++;
             }
             tm.layers++;
+            const size_t pf = llama_page_fault_count();
+            if (tm_last_faults != 0 && pf >= tm_last_faults) {
+                tm.faults += pf - tm_last_faults;
+            }
+            tm_last_faults = pf;
         }
         lap(tm.scan);
 
@@ -1367,9 +1374,10 @@ struct llama_moe_cache::impl {
             }
             const double k = 1000.0/t.ubatches; // ms per ubatch
             LLAMA_LOG_INFO("llama_moe_cache: timers %s: %zu ubatches, %zu layer lookups; ms per ubatch: scan %.2f, sync %.2f, plan %.2f, "
-                "prefetch %.2f, upload %.2f, evict %.2f, between %.2f, sum %.2f; prefetched %.2f MiB per ubatch\n",
+                "prefetch %.2f, upload %.2f, evict %.2f, between %.2f, sum %.2f; prefetched %.2f MiB per ubatch; page faults %.0f per ubatch\n",
                 name, t.ubatches, t.layers, t.scan*k, t.sync*k, t.plan*k, t.prefetch*k, t.upload*k, t.evict*k, t.between*k,
-                (t.scan + t.sync + t.plan + t.prefetch + t.upload + t.evict + t.between)*k, t.prefetch_bytes/1048576.0/t.ubatches);
+                (t.scan + t.sync + t.plan + t.prefetch + t.upload + t.evict + t.between)*k, t.prefetch_bytes/1048576.0/t.ubatches,
+                (double) t.faults/t.ubatches);
         };
         log_tm("ubatch <= 8", tm_small);
         log_tm("ubatch  > 8", tm_large);

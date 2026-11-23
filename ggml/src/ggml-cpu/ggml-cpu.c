@@ -1589,6 +1589,16 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
     return ptr;
 }
 
+// llama-fn i14.1: GGML_MMID_STEAL=1 splits one-token expert matmuls into 4 chunks per thread (work stealing); off by default
+static bool ggml_mmid_steal(void) {
+    static int v = -1; // benign race: every thread computes the same value
+    if (v < 0) {
+        const char * e = getenv("GGML_MMID_STEAL");
+        v = e != NULL && atoi(e) != 0 ? 1 : 0;
+    }
+    return v == 1;
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1745,8 +1755,15 @@ static void ggml_compute_forward_mul_mat_id(
         int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
 
         if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
-            nchunk0 = nr0 > nr1 ? nth : 1;
-            nchunk1 = nr0 > nr1 ? 1 : nth;
+            if (nr1 == 1 && !disable_chunking && ggml_mmid_steal()) {
+                // llama-fn i14.1: one token per expert, 4 chunks per thread so idle threads take over rows of a thread
+                // stalled on a page fault; each row is one vec_dot, so the output is bit-identical
+                nchunk0 = MIN(nr0, (int64_t) nth * 4);
+                nchunk1 = 1;
+            } else {
+                nchunk0 = nr0 > nr1 ? nth : 1;
+                nchunk1 = nr0 > nr1 ? 1 : nth;
+            }
         }
 
         const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;

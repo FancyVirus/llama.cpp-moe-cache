@@ -2220,16 +2220,72 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// llama-fn i14.1: GGML_SCHED_TIMERS=1 sums the wall time of each phase of compute_splits, by kind of split (CPU or GPU),
+// for short graph computes (< 400 ms, generation) and long ones (prompt batches); logged and reset in ggml_backend_sched_free
+//   wait  = copying the non-weight inputs: blocks on the events/streams of the backends that produce them
+//   pref  = ggml_backend_sched_prefetch_inputs (queues device->host copies of the next split's inputs)
+//   wcopy = copying host weights: the copy callback (the MoE cache copy()) runs here
+//   comp  = graph_compute_async: the whole compute for the CPU (synchronous), only the launch for a GPU
+struct ggml_sched_timers {
+    int64_t wait[2] = {0, 0}, pref[2] = {0, 0}, wcopy[2] = {0, 0}, comp[2] = {0, 0}, total = 0; // us
+    int64_t n = 0, n_splits[2] = {0, 0};
+};
+static ggml_sched_timers g_sched_timers[2];
+
+static bool ggml_sched_timing(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("GGML_SCHED_TIMERS");
+        v = e != NULL && atoi(e) != 0 ? 1 : 0;
+    }
+    return v == 1;
+}
+
+static void ggml_sched_timers_log(void) {
+    static const char * names[2] = { "short (< 400 ms)", "long" };
+    for (int b = 0; b < 2; b++) {
+        const ggml_sched_timers & t = g_sched_timers[b];
+        if (t.n == 0) {
+            continue;
+        }
+        const double k = 1e-3/t.n; // ms per compute
+        GGML_LOG_INFO("ggml_sched timers %s: %lld computes, %.1f ms each; CPU splits (%.1f per compute): wait %.2f, pref %.2f, wcopy %.2f, comp %.2f; "
+            "GPU splits (%.1f): wait %.2f, pref %.2f, wcopy %.2f, launch %.2f; unaccounted %.2f ms\n",
+            names[b], (long long) t.n, t.total*k,
+            (double) t.n_splits[0]/t.n, t.wait[0]*k, t.pref[0]*k, t.wcopy[0]*k, t.comp[0]*k,
+            (double) t.n_splits[1]/t.n, t.wait[1]*k, t.pref[1]*k, t.wcopy[1]*k, t.comp[1]*k,
+            (t.total - t.wait[0] - t.pref[0] - t.wcopy[0] - t.comp[0] - t.wait[1] - t.pref[1] - t.wcopy[1] - t.comp[1])*k);
+        g_sched_timers[b] = ggml_sched_timers();
+    }
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
 
+    const bool timing = ggml_sched_timing();
+    ggml_sched_timers cur;
+    const int64_t t_start = timing ? ggml_time_us() : 0;
+    int64_t t_mark = t_start;
+    auto lap = [&](int64_t & acc) {
+        if (timing) {
+            const int64_t t = ggml_time_us();
+            acc += t - t_mark;
+            t_mark = t;
+        }
+    };
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        const int kind = ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU ? 0 : 1;
+        if (timing) {
+            cur.n_splits[kind]++;
+            t_mark = ggml_time_us();
+        }
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2249,21 +2305,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_sched_copy_input(sched, split, input);
             }
         }
+        lap(cur.wait[kind]);
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
+        lap(cur.pref[kind]);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                 ggml_backend_sched_copy_input(sched, split, input);
             }
         }
+        lap(cur.wcopy[kind]);
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
+            lap(cur.comp[kind]);
         } else {
             // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
@@ -2304,6 +2364,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (timing) {
+        cur.total = ggml_time_us() - t_start;
+        ggml_sched_timers & g = g_sched_timers[cur.total >= 400000 ? 1 : 0];
+        for (int k = 0; k < 2; k++) {
+            g.wait[k] += cur.wait[k]; g.pref[k] += cur.pref[k]; g.wcopy[k] += cur.wcopy[k]; g.comp[k] += cur.comp[k];
+            g.n_splits[k] += cur.n_splits[k];
+        }
+        g.total += cur.total;
+        g.n++;
     }
 
     return GGML_STATUS_SUCCESS;
@@ -2385,6 +2456,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
+    }
+    if (ggml_sched_timing()) {
+        ggml_sched_timers_log();
     }
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
