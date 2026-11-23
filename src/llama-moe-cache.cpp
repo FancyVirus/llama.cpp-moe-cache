@@ -401,22 +401,29 @@ struct llama_moe_cache::impl {
     struct io_job {
         bool evict;
         llama_memory_ranges mr;
+        std::chrono::steady_clock::time_point pushed;
     };
-    std::thread             io_thread;
+    // i15: LLAMA_MOE_CACHE_IO_THREADS = number of I/O workers (default 1); with several, the CPU-miss prefetch of each
+    // expert tensor is its own job, so reads of one layer run at queue depth > 1
+    const int io_n_threads = [] { const char * v = getenv("LLAMA_MOE_CACHE_IO_THREADS"); const int n = v ? atoi(v) : 1; return n < 1 ? 1 : (n > 16 ? 16 : n); }();
+    std::vector<std::thread> io_threads;
     std::mutex              io_mutex;
     std::condition_variable io_cv;
     std::deque<io_job>      io_jobs;
     bool                    io_stop = false;
     double                  io_prefetch_s = 0, io_evict_s = 0; // worker-side time, under io_mutex
+    double                  io_prefetch_lat_s = 0;             // push-to-done of the prefetch jobs (queueing + read)
     size_t                  io_n_prefetch = 0, io_n_evict = 0;
 
     void worker_push(bool evict, llama_memory_ranges && mr) {
         {
             std::lock_guard<std::mutex> lock(io_mutex);
-            if (!io_thread.joinable()) {
-                io_thread = std::thread([this] { worker_loop(); });
+            if (io_threads.empty()) {
+                for (int i = 0; i < io_n_threads; ++i) {
+                    io_threads.emplace_back([this] { worker_loop(); });
+                }
             }
-            io_jobs.push_back({ evict, std::move(mr) });
+            io_jobs.push_back({ evict, std::move(mr), std::chrono::steady_clock::now() });
         }
         io_cv.notify_one();
     }
@@ -439,10 +446,13 @@ struct llama_moe_cache::impl {
             } else {
                 llama_prefetch(std::move(job.mr));
             }
-            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const auto t1 = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lock(io_mutex);
-            (job.evict ? io_evict_s : io_prefetch_s) += dt;
+            (job.evict ? io_evict_s : io_prefetch_s) += std::chrono::duration<double>(t1 - t0).count();
             (job.evict ? io_n_evict : io_n_prefetch)++;
+            if (!job.evict) {
+                io_prefetch_lat_s += std::chrono::duration<double>(t1 - job.pushed).count();
+            }
         }
     }
 
@@ -451,10 +461,11 @@ struct llama_moe_cache::impl {
             std::lock_guard<std::mutex> lock(io_mutex);
             io_stop = true;
         }
-        io_cv.notify_one();
-        if (io_thread.joinable()) {
-            io_thread.join();
+        io_cv.notify_all();
+        for (auto & t : io_threads) {
+            t.join();
         }
+        io_threads.clear();
     }
 
     std::vector<device> devices;
@@ -1274,6 +1285,15 @@ struct llama_moe_cache::impl {
                     for (const auto & f : fills) { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
                 }
                 for (const auto & f : cpu)   { (to_worker ? mr_cpu : mr).push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
+                // i15: with several workers, one job per expert tensor (gate, up, down) so they read in parallel; each job
+                // keeps its own adjacent ranges together for the merge in llama_prefetch
+                if (io_n_threads > 1 && !mr_cpu.empty()) {
+                    if (timing) {
+                        for (const auto & r : mr_cpu) { tm.prefetch_bytes += r.size; }
+                    }
+                    worker_push(false, std::move(mr_cpu));
+                    mr_cpu.clear();
+                }
             }
             if (timing) {
                 for (const auto & r : mr)     { tm.prefetch_bytes += r.size; }
@@ -1382,8 +1402,10 @@ struct llama_moe_cache::impl {
         log_tm("ubatch <= 8", tm_small);
         log_tm("ubatch  > 8", tm_large);
         if (timing && tm_small.ubatches > 0 && (io_n_prefetch > 0 || io_n_evict > 0)) {
-            LLAMA_LOG_INFO("llama_moe_cache: timers io worker: %zu prefetch jobs, %zu evict jobs; ms per ubatch <= 8: prefetch %.2f, evict %.2f\n",
-                io_n_prefetch, io_n_evict, io_prefetch_s*1000.0/tm_small.ubatches, io_evict_s*1000.0/tm_small.ubatches);
+            LLAMA_LOG_INFO("llama_moe_cache: timers io worker (%d threads): %zu prefetch jobs, %zu evict jobs; ms per ubatch <= 8: prefetch %.2f, evict %.2f "
+                "(summed over threads); prefetch push-to-done %.3f ms per job\n",
+                io_n_threads, io_n_prefetch, io_n_evict, io_prefetch_s*1000.0/tm_small.ubatches, io_evict_s*1000.0/tm_small.ubatches,
+                io_n_prefetch ? io_prefetch_lat_s*1000.0/io_n_prefetch : 0.0);
         }
     }
 };
