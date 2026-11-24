@@ -478,7 +478,16 @@ struct llama_moe_cache::impl {
     int64_t req_n = 0;                 // requests seen (a non-generation ubatch after generation starts a new one)
     int64_t ab_prev_req = 0, ab_prev_pos = 0;
     bool    ab_prev_gen = false;       // the previous ubatch was a one-token ubatch (its period can be measured)
-    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 15 ? 1 : w; }();
+    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 63 ? 1 : w; }();
+    // i18.5 (LOSSY): LLAMA_MOE_CACHE_SKIP_RANK=R - a CPU-miss expert whose best rank among the ubatch's tokens is R or
+    // worse (0 = highest router weight) is dropped: it reads a zero slot on the device and is not computed on the CPU,
+    // so it contributes nothing and costs no read. Cached experts and deferred uploads are never dropped. A/B bit 32.
+    const int skip_rank = [] { const char * v = getenv("LLAMA_MOE_CACHE_SKIP_RANK"); return v ? std::max(0, atoi(v)) : 0; }();
+    bool skip_on = false;
+    std::vector<int8_t>  min_rank;   // [n_expert] best rank of the expert in the current ubatch, 127 if not selected
+    std::vector<uint8_t> skip_mark;  // [n_expert] 1 if the expert is dropped in the current layer
+    size_t n_skipped_arm[2] = {0, 0}, n_cpu_arm[2] = {0, 0}; // dropped / CPU-miss experts in one-token ubatches, by arm
+    size_t n_skipped_total = 0, n_cpu_total = 0;
     // i18: LLAMA_MOE_CACHE_PF_COLD=N - skip the CPU-miss prefetch of experts the CPU split touched in the last N tokens
     // (their pages are likely still resident); on by itself with N > 0, or on the A/B arm with LLAMA_MOE_CACHE_AB_WHAT bit 4
     const int pf_cold_n = [] { const char * v = getenv("LLAMA_MOE_CACHE_PF_COLD"); return v ? std::max(0, atoi(v)) : 0; }();
@@ -505,6 +514,11 @@ struct llama_moe_cache::impl {
 
     // a new ubatch starts: A/B accounting and the CSV line of the token that just ended, then the arm of this one
     void on_new_ubatch(int64_t n_tok, std::chrono::steady_clock::time_point t) {
+        on_new_ubatch_inner(n_tok, t);
+        skip_on = skip_rank > 0 && ((ab_block > 0 && (ab_what & 32)) ? (n_tok == 1 && defer_on) : true);
+    }
+
+    void on_new_ubatch_inner(int64_t n_tok, std::chrono::steady_clock::time_point t) {
         const bool measure = timing && (ab_block > 0 || toklog != nullptr);
         if (measure) {
             if (n_tok == 1 && ab_prev_gen) {
@@ -567,10 +581,10 @@ struct llama_moe_cache::impl {
             } else {
                 defer_on = defer_env;
             }
-            defer_sel = defer_on && (ab_block == 0 || (ab_what & 1));
+            defer_sel = (ab_block > 0 && (ab_what & 1)) ? defer_on : defer_env;
             worker_prio.store(defer_on && ab_block > 0 && (ab_what & 2), std::memory_order_relaxed);
             worker_prio2.store(defer_on && ab_block > 0 && (ab_what & 8), std::memory_order_relaxed);
-            pf_cold_on = pf_cold_n > 0 && (ab_block > 0 ? (defer_on && (ab_what & 4)) : true);
+            pf_cold_on = pf_cold_n > 0 && ((ab_block > 0 && (ab_what & 4)) ? defer_on : true);
             ab_prev_valid = gen_run > 2; // the A/B statistic skips the first two tokens of each request
             ab_prev_arm   = defer_on;
             ab_prev_tok   = tok_gen;
@@ -1589,6 +1603,40 @@ struct llama_moe_cache::impl {
             tok_cpu_n   += cpu.size();
         }
 
+        // i18.5 (lossy): mark the CPU misses to drop; they keep their zero slot (so the zero-slot numbering stays unique)
+        size_t n_skip_layer = 0;
+        if (skip_on && has_cpu && !cpu.empty()) {
+            if (min_rank.size() < (size_t) n_expert_model) {
+                min_rank.assign(n_expert_model, 127);
+                skip_mark.assign(n_expert_model, 0);
+            }
+            for (int64_t t = 0; t < n_tok; ++t) {
+                for (int32_t k = 0; k < n_used; ++k) {
+                    int8_t & r = min_rank[ids[t*n_used + k]];
+                    r = std::min<int8_t>(r, (int8_t) k);
+                }
+            }
+            for (const auto & f : cpu) {
+                if (min_rank[f.expert] >= skip_rank) {
+                    skip_mark[f.expert] = 1;
+                    n_skip_layer++;
+                }
+            }
+            for (int64_t t = 0; t < n_tok; ++t) {
+                for (int32_t k = 0; k < n_used; ++k) {
+                    min_rank[ids[t*n_used + k]] = 127;
+                }
+            }
+        }
+        if (n_tok == 1 && ab_prev_gen) {
+            const int a = defer_on ? 1 : 0;
+            n_skipped_arm[a] += n_skip_layer;
+            n_cpu_arm[a]     += cpu.size();
+        }
+        n_skipped_total += n_skip_layer;
+        n_cpu_total     += cpu.size();
+        auto skipped = [&](int32_t e) { return n_skip_layer > 0 && skip_mark[e] != 0; };
+
         // i16: defer this token's fills: computed on the CPU now (a zero slot each), staged by the worker, uploaded next time
         std::vector<std::pair<uint8_t *, llama_memory_range>> stage_job;
         std::shared_ptr<std::atomic<bool>> stage_done;
@@ -1641,6 +1689,9 @@ struct llama_moe_cache::impl {
             }
             l.cpu_experts.clear();
             for (const auto & f : cpu) {
+                if (skipped(f.expert)) {
+                    continue; // dropped: no CPU compute, its zero slot gives 0 on the device
+                }
                 cpu_map[f.expert] = f.expert;
                 l.cpu_experts.push_back(f.expert);
             }
@@ -1660,6 +1711,9 @@ struct llama_moe_cache::impl {
                     for (const auto & f : fills) { mr.push_back({ (const uint8_t *) w->data + (size_t) f.expert*sz, sz }); }
                 }
                 for (const auto & f : cpu) {
+                    if (skipped(f.expert)) {
+                        continue; // dropped: nothing to read
+                    }
                     if (to_worker && n_tok == 1 && ab_prev_gen) {
                         const int64_t last = last_cpu_tok[il][f.expert];
                         const int a = defer_on ? 1 : 0;
@@ -1698,7 +1752,7 @@ struct llama_moe_cache::impl {
         // i18: stamps for the cold-only prefetch (both arms, so the arm only changes what is skipped); a filled expert's
         // host pages get evicted after its upload, so it is cold again
         if (!last_cpu_tok.empty() && n_tok == 1) {
-            for (const auto & f : cpu)   { last_cpu_tok[il][f.expert] = tok_gen; }
+            for (const auto & f : cpu)   { if (!skipped(f.expert)) { last_cpu_tok[il][f.expert] = tok_gen; } }
             for (const auto & f : fills) { last_cpu_tok[il][f.expert] = -1; }
         }
         lap(tm.prefetch);
@@ -1756,6 +1810,9 @@ struct llama_moe_cache::impl {
         st.hits   += n_hit;
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
+        if (n_skip_layer > 0) {
+            for (const auto & f : cpu) { skip_mark[f.expert] = 0; }
+        }
         st.bytes  += bytes + commit_bytes;
 
         // the next copy synchronizes the backend before it changes the slot map again
@@ -1901,6 +1958,11 @@ struct llama_moe_cache::impl {
                     io_n_stage_arm[a] ? io_stage_lat_arm_s[a]*1000.0/io_n_stage_arm[a] : 0.0, io_n_stage_arm[a]);
             }
             LLAMA_LOG_INFO("llama_moe_cache: staging half-reuse wait %.1f ms total\n", defer_spin_s*1000.0);
+        }
+        if (skip_rank > 0 && n_cpu_total > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: LOSSY rank skip R=%d: dropped %zu of %zu CPU-miss experts (%.1f%%); generation on arm %zu/%zu, off arm %zu/%zu\n",
+                skip_rank, n_skipped_total, n_cpu_total, 100.0*n_skipped_total/n_cpu_total,
+                n_skipped_arm[1], n_cpu_arm[1], n_skipped_arm[0], n_cpu_arm[0]);
         }
         log_tm("ubatch  > 8", tm_large);
         if (timing && tm_small.ubatches > 0 && (io_n_prefetch > 0 || io_n_evict > 0)) {
