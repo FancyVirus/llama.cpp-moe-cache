@@ -1313,6 +1313,18 @@ void llama_mem_state(double & avail_gib, double & cache_gib, double & ws_gib) {
 #endif
 }
 
+void llama_mem_private(double & private_ws_gib, double & private_bytes_gib) {
+    private_ws_gib = private_bytes_gib = 0.0;
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX2 pmc = {};
+    pmc.cb = sizeof(pmc);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *) &pmc, sizeof(pmc))) {
+        private_ws_gib    = (double) pmc.PrivateWorkingSetSize/1073741824.0;
+        private_bytes_gib = (double) pmc.PrivateUsage/1073741824.0;
+    }
+#endif
+}
+
 bool llama_ws_hard_max(size_t max_bytes) {
 #if defined(_WIN32)
     SIZE_T mn = 0, mx = 0;

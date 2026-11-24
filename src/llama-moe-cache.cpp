@@ -676,28 +676,36 @@ struct llama_moe_cache::impl {
                 tok_gen += pf_cold_n + 1; // i18.2: the prompt's reads churn RAM, so no stamp counts as recent across requests
             }
             gen_run       = 0;
+            // i25.3: the floor is refreshed at every request start, also when the whole prompt is <= 8 tokens
+            if (ws_floor_mib > 0 && ws_floor_req != req_n) {
+                ws_floor_req = req_n;
+                const bool fab = ab_block > 0 && (ab_what & 2048);
+                const bool farm = fab ? ab_arm_of((size_t) req_n) != (bool) ab_flip : true;
+                req_arm_floor = farm ? 1 : 0;
+                const auto t0 = std::chrono::steady_clock::now();
+                bool ok;
+                if (farm) {
+                    double av, ca, ws;
+                    llama_mem_state(av, ca, ws);
+                    const double cap_gib = ws + av - ws_floor_mib/1024.0;
+                    ok = cap_gib > 4.0 && llama_ws_hard_max((size_t) (cap_gib*1073741824.0));
+                    if (timing) {
+                        double pws, pb;
+                        llama_mem_private(pws, pb);
+                        LLAMA_LOG_INFO("llama_moe_cache: request %lld mem: working set %.2f GiB (private %.2f, mapped %.2f), "
+                            "private bytes %.2f GiB, avail %.2f GiB, sys cache %.2f GiB -> cap %.2f GiB\n",
+                            (long long) req_n, ws, pws, ws - pws, pb, av, ca, cap_gib);
+                    }
+                } else {
+                    ok = llama_ws_hard_max(0);
+                }
+                (ok ? ws_cap_set : ws_cap_fail)++;
+                ws_cap_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()*1000.0;
+            }
             if (n_tok > 8) {
                 const bool ab = ab_block > 0 && (ab_what & 1024);
                 const bool arm = ab ? ab_arm_of((size_t) req_n) != (bool) ab_flip : prompt_async_env;
                 prompt_async_on = arm;
-                if (ws_floor_mib > 0 && ws_floor_req != req_n) {
-                    ws_floor_req = req_n;
-                    const bool fab = ab_block > 0 && (ab_what & 2048);
-                    const bool farm = fab ? ab_arm_of((size_t) req_n) != (bool) ab_flip : true;
-                    req_arm_floor = farm ? 1 : 0;
-                    const auto t0 = std::chrono::steady_clock::now();
-                    bool ok;
-                    if (farm) {
-                        double av, ca, ws;
-                        llama_mem_state(av, ca, ws);
-                        const double cap_gib = ws + av - ws_floor_mib/1024.0;
-                        ok = cap_gib > 4.0 && llama_ws_hard_max((size_t) (cap_gib*1073741824.0));
-                    } else {
-                        ok = llama_ws_hard_max(0);
-                    }
-                    (ok ? ws_cap_set : ws_cap_fail)++;
-                    ws_cap_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()*1000.0;
-                }
                 lg_prev = true; lg_prev_arm = arm ? 1 : 0; lg_prev_start = t;
             }
             ab_prev_valid = false;

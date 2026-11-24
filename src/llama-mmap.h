@@ -118,6 +118,9 @@ void llama_mem_state(double & avail_gib, double & cache_gib, double & ws_gib);
 // Returns false on error (Windows only; false elsewhere).
 bool llama_ws_hard_max(size_t max_bytes);
 
+// i26.1: private working set and private bytes (commit) of this process, in GiB (Windows only, 0 elsewhere)
+void llama_mem_private(double & private_ws_gib, double & private_bytes_gib);
+
 // Unbuffered direct reads of byte ranges of mapped model files, bypassing the page cache (Windows only).
 // src is an address inside a llama_mmap view; buf must be 4096-aligned with room for llama_direct_span(size) bytes.
 // On success data points at the bytes of src inside buf.
