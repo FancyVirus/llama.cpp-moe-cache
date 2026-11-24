@@ -1574,6 +1574,18 @@ struct llama_moe_cache::impl {
                     const ggml_tensor * w  = l.experts[ip];
                     const size_t        sz = w->nb[2];
                     const uint8_t * src_e  = (const uint8_t *) w->data + (size_t) p.e*sz;
+                    // debug: LLAMA_MOE_CACHE_DEFER_VERIFY=1 compares the staged copy with the mmap before the upload
+                    static const bool verify = [] { const char * v = getenv("LLAMA_MOE_CACHE_DEFER_VERIFY"); return v && atoi(v) != 0; }();
+                    if (verify && staged && memcmp(p.ptr[ip], src_e, sz) != 0) {
+                        size_t off = 0;
+                        while (off < sz && p.ptr[ip][off] == src_e[off]) { off++; }
+                        const defer_stage & ds = *dstages[g.id];
+                        const size_t rel = (size_t) (p.ptr[ip] - ds.base);
+                        LLAMA_LOG_WARN("DEFER_VERIFY: mismatch tok %lld layer %d expert %d tensor %zu slot %d: first diff at %zu of %zu; "
+                            "staging half %zu offset %zu; half tok %lld/%lld used %zu/%zu\n",
+                            (long long) tok_gen, il, p.e, ip, p.s, off, sz, rel/ds.cap, rel%ds.cap,
+                            (long long) ds.tok[0], (long long) ds.tok[1], ds.used[0], ds.used[1]);
+                    }
                     ggml_backend_tensor_set_async(backend, g.banks[ip], staged ? p.ptr[ip] : src_e, (size_t) p.s*sz, sz);
                     commit_bytes += sz;
                     mr_ev.push_back({ src_e, sz });
