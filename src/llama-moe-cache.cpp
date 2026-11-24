@@ -1515,10 +1515,16 @@ struct llama_moe_cache::impl {
             }
         }
         GGML_ASSERT(ggml_is_contiguous(sel));
-        GGML_ASSERT(sel->op == GGML_OP_RESHAPE); // of the [n_expert_used, n_tokens] ids, see build_lookup
-
-        const int32_t n_used = (int32_t) sel->src[0]->ne[0];
-        const int64_t n_tok  = sel->src[0]->ne[1];
+        // the reshape of the [n_expert_used, n_tokens] ids (see build_lookup), or the scheduler's copy of it when the
+        // router ran on another device (e.g. the extra passes of a looped model, whose layers can sit on the other GPU)
+        int32_t n_used;
+        if (sel->op == GGML_OP_RESHAPE) {
+            n_used = (int32_t) sel->src[0]->ne[0];
+        } else {
+            n_used = n_expert_used;
+            GGML_ASSERT(ggml_nelements(sel) % n_used == 0);
+        }
+        const int64_t n_tok  = ggml_nelements(sel)/n_used;
         // a new ubatch: signalled by llama_context (begin_ubatch); without that signal, inferred from the layer order
         const bool new_ub = ubatch_signalled ? ubatch_started : !(last_il_any >= 0 && il > last_il_any);
         ubatch_started = false;
@@ -1527,7 +1533,7 @@ struct llama_moe_cache::impl {
         }
         last_il_any = il;
 
-        timers & tm = sel->src[0]->ne[1] <= 8 ? tm_small : tm_large;
+        timers & tm = n_tok <= 8 ? tm_small : tm_large;
         if (timing) {
             if (!new_ub && tm_last_il >= 0) {
                 const double gap = std::chrono::duration<double>(t_entry - tm_last_exit).count();
