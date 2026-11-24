@@ -711,7 +711,8 @@ struct llama_direct_file {
     const uint8_t * addr;
     size_t          size;
     std::wstring    path;
-    HANDLE          h = INVALID_HANDLE_VALUE;
+    HANDLE          h  = INVALID_HANDLE_VALUE;
+    HANDLE          hc = INVALID_HANDLE_VALUE; // buffered handle for llama_read_cached
 };
 std::mutex                     g_direct_mu;
 std::vector<llama_direct_file> g_direct;
@@ -734,6 +735,9 @@ static void llama_direct_unregister(const void * addr) {
         if (g_direct[i].addr == addr) {
             if (g_direct[i].h != INVALID_HANDLE_VALUE) {
                 CloseHandle(g_direct[i].h);
+            }
+            if (g_direct[i].hc != INVALID_HANDLE_VALUE) {
+                CloseHandle(g_direct[i].hc);
             }
             g_direct.erase(g_direct.begin() + i);
             return;
@@ -1238,6 +1242,47 @@ void llama_ranges_resident(const llama_memory_ranges & mr, std::vector<uint8_t> 
     }
 #else
     GGML_UNUSED(mr);
+#endif
+}
+
+size_t llama_read_cached(const llama_memory_ranges & mr) {
+#if defined(_WIN32)
+    static thread_local std::vector<uint8_t> scratch;
+    size_t total = 0;
+    for (const auto & r : mr) {
+        HANDLE h;
+        uint64_t off;
+        {
+            std::lock_guard<std::mutex> lock(g_direct_mu);
+            llama_direct_file * f = llama_direct_find(r.addr, r.size);
+            if (f == nullptr) {
+                continue;
+            }
+            if (f->hc == INVALID_HANDLE_VALUE) {
+                f->hc = CreateFileW(f->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+                if (f->hc == INVALID_HANDLE_VALUE) {
+                    return total;
+                }
+            }
+            h   = f->hc;
+            off = (uint64_t) ((const uint8_t *) r.addr - f->addr);
+        }
+        if (scratch.size() < r.size) {
+            scratch.resize(r.size);
+        }
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) (off & 0xffffffffu);
+        ov.OffsetHigh = (DWORD) (off >> 32);
+        DWORD got = 0;
+        if (ReadFile(h, scratch.data(), (DWORD) r.size, &got, &ov)) {
+            total += got;
+        }
+    }
+    return total;
+#else
+    GGML_UNUSED(mr);
+    return 0;
 #endif
 }
 

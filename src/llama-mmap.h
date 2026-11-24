@@ -103,6 +103,11 @@ size_t llama_page_fault_count();
 // elsewhere or on error). One batched query for all ranges.
 void llama_ranges_resident(const llama_memory_ranges & mr, std::vector<uint8_t> & resident);
 
+// Read byte ranges of mapped model files through the file cache (buffered positional ReadFile into a scratch buffer,
+// data discarded): the mapped view shares those pages, so they become resident. Safe from several threads at once.
+// Returns the bytes read (0 elsewhere or on error).
+size_t llama_read_cached(const llama_memory_ranges & mr);
+
 // Kernel-mode CPU time of this process so far, in ms (Windows only, 0 elsewhere).
 double llama_process_kernel_ms();
 
