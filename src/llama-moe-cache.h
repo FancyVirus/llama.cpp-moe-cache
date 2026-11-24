@@ -53,6 +53,12 @@ public:
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
+    // i22: true if the graph being built should compute the shared expert next to the cached experts (LLAMA_MOE_CACHE_SHEXP_EARLY,
+    // A/B bit 256 on one-token ubatches; the arm is predicted at graph build, so run the A/B with LLAMA_GRAPH_REUSE_DISABLE=1)
+    bool shexp_early(int64_t n_tokens) const;
+    // i22: a tensor build_experts adds to the graph right after the cached experts (consumed once; nullptr clears it)
+    void set_early(ggml_tensor * t) const;
+
     // called by llama_context before each ubatch is computed (layers can repeat within a ubatch in looped models)
     void begin_ubatch();
 

@@ -1,3 +1,4 @@
+#include "../llama-moe-cache.h"
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -1219,6 +1220,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
+    // i22: with LLAMA_MOE_CACHE_SHEXP_EARLY the shared expert is built first and expanded by the MoE cache right after the
+    // cached experts, so its GPU work overlaps the CPU misses instead of following them; same ops and inputs either way
+    ggml_tensor * shexp_early = nullptr;
+    if (moe_cache != nullptr && model.layers[il].ffn_up_shexp != nullptr && moe_cache->shexp_early(n_tokens)) {
+        // same ops as the shared-expert branch below
+        shexp_early = build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(shexp_early, "ffn_shexp", il);
+        ggml_tensor * shared_gate = ggml_sigmoid(ctx0, build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur));
+        cb(shared_gate, "shared_expert_gate_sigmoid", il);
+        shexp_early = ggml_mul(ctx0, shexp_early, shared_gate);
+        cb(shexp_early, "ffn_shexp_gated", il);
+        moe_cache->set_early(shexp_early);
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1232,6 +1252,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
             nullptr, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
+    if (shexp_early != nullptr) {
+        moe_cache->set_early(nullptr); // not consumed when this layer did not use the cache
+        cur = ggml_add(ctx0, moe_out, shexp_early);
+        cb(cur, "ffn_out", il);
+        return cur;
+    }
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {

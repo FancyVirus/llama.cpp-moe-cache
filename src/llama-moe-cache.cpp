@@ -484,7 +484,12 @@ struct llama_moe_cache::impl {
     int64_t req_n = 0;                 // requests seen (a non-generation ubatch after generation starts a new one)
     int64_t ab_prev_req = 0, ab_prev_pos = 0;
     bool    ab_prev_gen = false;       // the previous ubatch was a one-token ubatch (its period can be measured)
-    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 255 ? 1 : w; }();
+    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 1023 ? 1 : w; }();
+    // i22: the shared expert in the GPU split of the cached experts, so it runs while the CPU computes the misses
+    const bool shexp_env = [] { const char * v = getenv("LLAMA_MOE_CACHE_SHEXP_EARLY"); return v != nullptr && atoi(v) != 0; }();
+    ggml_tensor * early_expand = nullptr;
+    int  shexp_pred = -1;           // arm predicted at the last one-token graph build, -1 none
+    size_t shexp_pred_ok = 0, shexp_pred_bad = 0, shexp_graphs[2] = {0, 0};
     // i21: A/B bit 128 switches work stealing in the one-token expert matmul (GGML_MMID_STEAL) per token, through the CPU
     // backend's proc address; outside the A/B the env decides
     void (*mmid_set_steal)(int) = [] {
@@ -614,6 +619,10 @@ struct llama_moe_cache::impl {
             pf_read_on = pf_read_k > 0 && ((ab_block > 0 && (ab_what & 64)) ? defer_on : true);
             if (mmid_set_steal && ab_block > 0 && (ab_what & 128)) {
                 mmid_set_steal(defer_on ? 1 : 0);
+            }
+            if (ab_block > 0 && (ab_what & 256) && shexp_pred >= 0) {
+                (shexp_pred == (int) defer_on ? shexp_pred_ok : shexp_pred_bad)++;
+                shexp_pred = -1;
             }
             ab_prev_valid = gen_run > 2; // the A/B statistic skips the first two tokens of each request
             ab_prev_arm   = defer_on;
@@ -2080,6 +2089,8 @@ struct llama_moe_cache::impl {
                     "skipped %.1f MiB per token (cold-only N=%d)\n", a ? "on " : "off",
                     ntok ? io_prefetch_arm_s[a]*1000.0/ntok : 0.0, io_n_prefetch_arm[a],
                     ntok ? pf_pushed_bytes[a]/1048576.0/ntok : 0.0, ntok ? pf_skipped_bytes[a]/1048576.0/ntok : 0.0, pf_cold_n);
+                LLAMA_LOG_INFO("llama_moe_cache: A/B %s shexp-early graphs %zu (arm predicted ok %zu, wrong %zu)\n",
+                    a ? "on " : "off", shexp_graphs[a], shexp_pred_ok, shexp_pred_bad);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s io: prefetch jobs < 0.2 ms %zu, >= 0.2 ms %zu\n",
                     a ? "on " : "off", io_fast_jobs[a], io_cold_jobs[a]);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s io: cached-read cold %.1f MiB per token (PF_READ=%d)\n",
@@ -2195,11 +2206,34 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         // the cached experts and the misses computed from the host experts, each reads the others as zero
         // the cached experts come first in the graph, so that they are computed while the misses are
         ggml_build_forward_expand(g.gf, experts);
+        if (pimpl->early_expand != nullptr) {
+            ggml_build_forward_expand(g.gf, pimpl->early_expand); // i22: same GPU split as the cached experts
+            pimpl->early_expand = nullptr;
+        }
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.cpu_ids, false, user_data));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }
 
     return experts;
+}
+
+bool llama_moe_cache::shexp_early(int64_t n_tokens) const {
+    auto & p = *pimpl;
+    if (p.ab_block > 0 && (p.ab_what & 256)) {
+        if (n_tokens != 1) {
+            return false;
+        }
+        // the arm on_new_ubatch will give this token: gen_run is still the previous count here
+        const bool arm = p.ab_arm_of((size_t) (p.gen_run/p.ab_block)) != (bool) (p.req_n & 1);
+        p.shexp_pred = arm ? 1 : 0;
+        p.shexp_graphs[arm ? 1 : 0]++;
+        return arm;
+    }
+    return p.shexp_env;
+}
+
+void llama_moe_cache::set_early(ggml_tensor * t) const {
+    pimpl->early_expand = t;
 }
 
 void llama_moe_cache::begin_ubatch() {
