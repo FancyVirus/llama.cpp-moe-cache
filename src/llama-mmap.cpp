@@ -1298,6 +1298,21 @@ double llama_process_kernel_ms() {
 #endif
 }
 
+void llama_mem_state(double & avail_gib, double & cache_gib, double & ws_gib) {
+    avail_gib = cache_gib = ws_gib = 0.0;
+#if defined(_WIN32)
+    PERFORMANCE_INFORMATION pi = {};
+    if (K32GetPerformanceInfo(&pi, sizeof(pi))) {
+        avail_gib = (double) pi.PhysicalAvailable*pi.PageSize/1073741824.0;
+        cache_gib = (double) pi.SystemCache*pi.PageSize/1073741824.0;
+    }
+    PROCESS_MEMORY_COUNTERS pmc = {};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        ws_gib = (double) pmc.WorkingSetSize/1073741824.0;
+    }
+#endif
+}
+
 size_t llama_page_fault_count() {
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS pmc;

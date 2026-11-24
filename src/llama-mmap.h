@@ -111,6 +111,9 @@ size_t llama_read_cached(const llama_memory_ranges & mr);
 // Kernel-mode CPU time of this process so far, in ms (Windows only, 0 elsewhere).
 double llama_process_kernel_ms();
 
+// i23.1: system available memory, system file cache and this process's working set, in GiB (Windows only, 0 elsewhere)
+void llama_mem_state(double & avail_gib, double & cache_gib, double & ws_gib);
+
 // Unbuffered direct reads of byte ranges of mapped model files, bypassing the page cache (Windows only).
 // src is an address inside a llama_mmap view; buf must be 4096-aligned with room for llama_direct_span(size) bytes.
 // On success data points at the bytes of src inside buf.

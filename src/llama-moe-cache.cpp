@@ -535,6 +535,14 @@ struct llama_moe_cache::impl {
         if (f) { fprintf(f, "req,pos,arm,period_ms,sync_ms,prefetch_ms,upload_ms,evict_ms,between_ms,rest_ms,faults,fills,cpu_misses,io_qmax,max_between_ms,max_between_layer,kernel_ms\n"); }
         return f; }();
     size_t  tok_fills_n = 0, tok_cpu_n = 0;             // misses of the current token (before deferral)
+    // i23.1: LLAMA_MOE_CACHE_STALL_LOG=1 - a one-token layer gap over 250 ms logs memory state (at token begin and now),
+    // kernel ms over the gap and the I/O worker's job in flight
+    const bool stall_log = [] { const char * v = getenv("LLAMA_MOE_CACHE_STALL_LOG"); return v != nullptr && atoi(v) != 0; }();
+    double stall_avail0 = 0, stall_cache0 = 0, stall_ws0 = 0, stall_kern_exit = 0;
+    std::atomic<int>     wk_kind{0};   // 0 idle, 1 prefetch, 2 evict, 3 stage, 4 cached read
+    std::atomic<size_t>  wk_bytes{0};
+    std::atomic<int64_t> wk_t0{0};     // steady_clock ns at job start
+    size_t n_stalls = 0;
     double  tok_max_between = 0;                        // largest single-layer gap of the current token, s
     int32_t tok_max_between_il = -1;
     size_t  io_qmax = 0;                                // longest I/O queue since the last token, under io_mutex
@@ -598,6 +606,9 @@ struct llama_moe_cache::impl {
         tok_fills_n = tok_cpu_n = 0;
         tok_max_between = 0;
         tok_max_between_il = -1;
+        if (stall_log && n_tok == 1) {
+            llama_mem_state(stall_avail0, stall_cache0, stall_ws0);
+        }
         {
             std::lock_guard<std::mutex> lock(io_mutex);
             io_qmax = io_jobs.size();
@@ -765,13 +776,27 @@ struct llama_moe_cache::impl {
                 job = std::move(*pick);
                 io_jobs.erase(pick);
             }
+            auto wk_set = [&](int kind, size_t bytes) {
+                if (stall_log) {
+                    wk_bytes.store(bytes, std::memory_order_relaxed);
+                    wk_t0.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+                    wk_kind.store(kind, std::memory_order_release);
+                }
+            };
+            auto mr_bytes = [](const llama_memory_ranges & mr) { size_t b = 0; for (const auto & r : mr) { b += r.size; } return b; };
             if (!job.stage.empty()) {
+                if (stall_log) {
+                    size_t b = 0;
+                    for (const auto & c : job.stage) { b += c.second.size; }
+                    wk_set(3, b);
+                }
                 const auto t0 = std::chrono::steady_clock::now();
                 for (const auto & c : job.stage) {
                     memcpy(c.first, c.second.addr, c.second.size);
                 }
                 job.done->store(true, std::memory_order_release);
                 job.outstanding->fetch_sub(1, std::memory_order_release);
+                wk_set(0, 0);
                 std::lock_guard<std::mutex> lock(io_mutex);
                 io_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 io_n_stage++;
@@ -781,6 +806,7 @@ struct llama_moe_cache::impl {
                 }
                 continue;
             }
+            wk_set(job.evict ? 2 : job.cached ? 4 : 1, stall_log ? mr_bytes(job.mr) : 0);
             const auto t0 = std::chrono::steady_clock::now();
             size_t cold_read = 0;
             if (job.evict) {
@@ -800,6 +826,7 @@ struct llama_moe_cache::impl {
                 llama_prefetch(std::move(job.mr));
             }
             const auto t1 = std::chrono::steady_clock::now();
+            wk_set(0, 0);
             std::lock_guard<std::mutex> lock(io_mutex);
             (job.evict ? io_evict_s : io_prefetch_s) += std::chrono::duration<double>(t1 - t0).count();
             (job.evict ? io_n_evict : io_n_prefetch)++;
@@ -1615,6 +1642,25 @@ struct llama_moe_cache::impl {
                     tok_max_between    = gap;
                     tok_max_between_il = il;
                 }
+                if (stall_log && n_tok == 1 && gap > 0.250) {
+                    double av, ca, ws;
+                    llama_mem_state(av, ca, ws);
+                    const int    kind = wk_kind.load(std::memory_order_acquire);
+                    const double wk_ms = kind ? (std::chrono::steady_clock::now().time_since_epoch().count() - wk_t0.load(std::memory_order_relaxed))/1e6 : 0.0;
+                    size_t qn;
+                    {
+                        std::lock_guard<std::mutex> lock(io_mutex);
+                        qn = io_jobs.size();
+                    }
+                    n_stalls++;
+                    LLAMA_LOG_INFO("llama_moe_cache: STALL #%zu layer %d gap %.1f ms (token #%lld %s): kernel %.1f ms over the gap; "
+                        "avail %.2f -> %.2f GiB, sys cache %.2f -> %.2f GiB, working set %.2f -> %.2f GiB; "
+                        "worker %s %.1f MiB for %.1f ms, queue %zu\n",
+                        n_stalls, il, gap*1000.0, (long long) gen_run, defer_on ? "on" : "off",
+                        llama_process_kernel_ms() - stall_kern_exit, stall_avail0, av, stall_cache0, ca, stall_ws0, ws,
+                        kind == 1 ? "prefetch" : kind == 2 ? "evict" : kind == 3 ? "stage" : kind == 4 ? "cached-read" : "idle",
+                        wk_bytes.load(std::memory_order_relaxed)/1048576.0, wk_ms, qn);
+                }
             } else {
                 tm.ubatches++;
             }
@@ -1957,6 +2003,9 @@ struct llama_moe_cache::impl {
         if (timing) {
             tm_last_il   = il;
             tm_last_exit = clk::now();
+            if (stall_log) {
+                stall_kern_exit = llama_process_kernel_ms();
+            }
         }
 
         return true;
