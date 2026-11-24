@@ -935,10 +935,16 @@ struct llama_moe_cache::impl {
         prof.assign((size_t) model.layers.size()*n_expert_model, 0);
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
+        // looped architectures give their extra passes their own layer entries that point at the same expert tensors:
+        // cache each physical layer once (build_lookup maps the passes back to it)
+        std::unordered_map<const ggml_tensor *, size_t> seen_experts;
         for (size_t il = 0; il < model.layers.size(); ++il) {
             auto experts = llama_moe_cache_layer_experts(model.layers[il]);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
                 continue;
+            }
+            if (!seen_experts.emplace(experts[0], il).second) {
+                continue; // a later pass of a looped layer
             }
             const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == model.dev_layer(il); });
             if (it_dev == devices.end()) {
