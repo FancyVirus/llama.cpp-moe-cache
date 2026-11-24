@@ -2375,6 +2375,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
         g.total += cur.total;
         g.n++;
+        // i17: generation-sized computes that ran slow (150-400 ms), at most 200 lines
+        static int n_slow = 0;
+        if (cur.total >= 150000 && cur.total < 400000 && n_slow < 200) {
+            n_slow++;
+            GGML_LOG_INFO("ggml_sched slow compute: %.1f ms; CPU wait %.1f, wcopy %.1f, comp %.1f; GPU wait %.1f, pref %.1f, wcopy %.1f, launch %.1f\n",
+                cur.total*1e-3, cur.wait[0]*1e-3, cur.wcopy[0]*1e-3, cur.comp[0]*1e-3,
+                cur.wait[1]*1e-3, cur.pref[1]*1e-3, cur.wcopy[1]*1e-3, cur.comp[1]*1e-3);
+        }
     }
 
     return GGML_STATUS_SUCCESS;
