@@ -486,7 +486,16 @@ struct llama_moe_cache::impl {
     int64_t req_n = 0;                 // requests seen (a non-generation ubatch after generation starts a new one)
     int64_t ab_prev_req = 0, ab_prev_pos = 0;
     bool    ab_prev_gen = false;       // the previous ubatch was a one-token ubatch (its period can be measured)
-    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 1023 ? 1 : w; }();
+    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 2047 ? 1 : w; }();
+    // i24: LLAMA_MOE_CACHE_PROMPT_ASYNC=1 - prompt ubatches (n_tok > 8) send their CPU-miss prefetch and their evicts to the
+    // I/O worker like one-token ubatches do, instead of blocking the caller. A/B bit 1024: the arm is per request (on, off,
+    // off, on by request number, inverted by AB_FLIP). Wall time of each large ubatch is summed per arm.
+    const bool prompt_async_env = [] { const char * v = getenv("LLAMA_MOE_CACHE_PROMPT_ASYNC"); return v != nullptr && atoi(v) != 0; }();
+    bool   prompt_async_on = false;
+    bool   lg_prev = false; int lg_prev_arm = 0;
+    std::chrono::steady_clock::time_point lg_prev_start;
+    double lg_sum[2] = {0, 0}; size_t lg_n[2] = {0, 0};
+    std::vector<std::pair<int64_t, std::pair<int, double>>> lg_recs; // (request, (arm, seconds))
     // i22: the shared expert in the GPU split of the cached experts, so it runs while the CPU computes the misses
     const bool shexp_env = [] { const char * v = getenv("LLAMA_MOE_CACHE_SHEXP_EARLY"); return v != nullptr && atoi(v) != 0; }();
     ggml_tensor * early_expand = nullptr;
@@ -615,6 +624,13 @@ struct llama_moe_cache::impl {
             std::lock_guard<std::mutex> lock(io_mutex);
             io_qmax = io_jobs.size();
         }
+        if (lg_prev) {
+            const double d = std::chrono::duration<double>(t - lg_prev_start).count();
+            lg_sum[lg_prev_arm] += d;
+            lg_n[lg_prev_arm]++;
+            lg_recs.push_back({ req_n, { lg_prev_arm, d } });
+            lg_prev = false;
+        }
         if (n_tok == 1) {
             tok_gen++;
             gen_run++;
@@ -649,6 +665,12 @@ struct llama_moe_cache::impl {
                 tok_gen += pf_cold_n + 1; // i18.2: the prompt's reads churn RAM, so no stamp counts as recent across requests
             }
             gen_run       = 0;
+            if (n_tok > 8) {
+                const bool ab = ab_block > 0 && (ab_what & 1024);
+                const bool arm = ab ? ab_arm_of((size_t) req_n) != (bool) ab_flip : prompt_async_env;
+                prompt_async_on = arm;
+                lg_prev = true; lg_prev_arm = arm ? 1 : 0; lg_prev_start = t;
+            }
             ab_prev_valid = false;
             ab_prev_gen   = false;
             defer_sel     = false;
@@ -1691,7 +1713,7 @@ struct llama_moe_cache::impl {
             l.cpu_acc = acc & 0xffff;
             return (size_t) (acc >> 16);
         };
-        const bool to_worker = async_io && n_tok <= 8;
+        const bool to_worker = async_io && (n_tok <= 8 || prompt_async_on);
 
         // i16: upload the fills deferred by the last ubatch, before plan() so that they count as hits
         size_t commit_bytes = 0;
@@ -2142,6 +2164,13 @@ struct llama_moe_cache::impl {
                     ntok ? pf_pushed_bytes[a]/1048576.0/ntok : 0.0, ntok ? pf_skipped_bytes[a]/1048576.0/ntok : 0.0, pf_cold_n);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s shexp-early graphs %zu (arm predicted ok %zu, wrong %zu)\n",
                     a ? "on " : "off", shexp_graphs[a], shexp_pred_ok, shexp_pred_bad);
+                LLAMA_LOG_INFO("llama_moe_cache: A/B %s prompt ubatches: %zu, mean wall %.1f ms (PROMPT_ASYNC arm)\n",
+                    a ? "on " : "off", lg_n[a], lg_n[a] ? lg_sum[a]*1000.0/lg_n[a] : 0.0);
+                if (a == 1 && !lg_recs.empty()) {
+                    std::string rl;
+                    for (const auto & r : lg_recs) { rl += " " + std::to_string(r.first) + ":" + std::to_string(r.second.first) + ":" + std::to_string((int) (r.second.second*1000.0)); }
+                    LLAMA_LOG_INFO("llama_moe_cache: prompt ubatches (request:arm:ms):%s\n", rl.c_str());
+                }
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s io: prefetch jobs < 0.2 ms %zu, >= 0.2 ms %zu\n",
                     a ? "on " : "off", io_fast_jobs[a], io_cold_jobs[a]);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s io: cached-read cold %.1f MiB per token (PF_READ=%d)\n",
