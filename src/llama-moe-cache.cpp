@@ -450,7 +450,14 @@ struct llama_moe_cache::impl {
         std::shared_ptr<std::atomic<bool>> done;
         int     half = 0;   // staging half the copy went to
         int64_t tok  = -1;  // ds.tok[half] when the copy was queued
+        bool    early = false; // i27: already uploaded from staging by another device's copy()
     };
+    // i27: LLAMA_MOE_CACHE_EARLY_COMMIT=1 - in a one-token ubatch, copy() of a layer on one device uploads the staged
+    // deferred fills of the OTHER device's layers right away, on that device's stream, while that device is idle; the
+    // owning layer's commit then keeps the bookkeeping and skips the upload. A/B bit 16384.
+    const bool early_env = [] { const char * v = getenv("LLAMA_MOE_CACHE_EARLY_COMMIT"); return v != nullptr && atoi(v) != 0; }();
+    bool   early_on = false;
+    size_t n_commit_early = 0, n_commit_late = 0;
     std::vector<std::vector<pending>> pend; // per layer
     int64_t tok_gen  = 0;     // one-token ubatches so far
     int32_t last_il_any = -1;
@@ -486,7 +493,7 @@ struct llama_moe_cache::impl {
     int64_t req_n = 0;                 // requests seen (a non-generation ubatch after generation starts a new one)
     int64_t ab_prev_req = 0, ab_prev_pos = 0;
     bool    ab_prev_gen = false;       // the previous ubatch was a one-token ubatch (its period can be measured)
-    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 4095 ? 1 : w; }();
+    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 32767 ? 1 : w; }();
     // i25: LLAMA_MOE_CACHE_WS_FLOOR_MIB=F - at each request start the process gets a hard working-set maximum of
     // working set + available - F, so about F MiB of RAM stays available (excess pages go to standby, still cached).
     // A/B bit 2048, per request like i24 (the cap is process-wide); the off arm removes the cap.
@@ -655,6 +662,7 @@ struct llama_moe_cache::impl {
             worker_prio.store(defer_on && ab_block > 0 && (ab_what & 2), std::memory_order_relaxed);
             worker_prio2.store(defer_on && ab_block > 0 && (ab_what & 8), std::memory_order_relaxed);
             pf_cold_on = pf_cold_n > 0 && ((ab_block > 0 && (ab_what & 4)) ? defer_on : true);
+            early_on   = (ab_block > 0 && (ab_what & 16384)) ? defer_on : early_env;
             pf_ws_on   = (ab_block > 0 && (ab_what & 16)) ? defer_on : pf_ws_env;
             pf_read_on = pf_read_k > 0 && ((ab_block > 0 && (ab_what & 64)) ? defer_on : true);
             if (mmid_set_steal && ab_block > 0 && (ab_what & 128)) {
@@ -711,6 +719,7 @@ struct llama_moe_cache::impl {
             ab_prev_valid = false;
             ab_prev_gen   = false;
             defer_sel     = false;
+            early_on      = false;
             worker_prio.store(false, std::memory_order_relaxed);
             if (mmid_set_steal && ab_block > 0 && (ab_what & 128)) {
                 mmid_set_steal(0);
@@ -1762,6 +1771,22 @@ struct llama_moe_cache::impl {
                     n_commit_stale++; // the slot was given to another expert meanwhile
                     continue;
                 }
+                if (p.early) {
+                    // i27: the bytes are on the device already; only the bookkeeping is left
+                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                        const size_t sz = l.experts[ip]->nb[2];
+                        mr_ev.push_back({ (const uint8_t *) l.experts[ip]->data + (size_t) p.e*sz, sz });
+                    }
+                    slots[p.e] = p.s;
+                    if (!last_cpu_tok.empty()) {
+                        last_cpu_tok[il][p.e] = -1;
+                    }
+                    n_commit_staged++;
+                    continue;
+                }
+                if (early_on) {
+                    n_commit_late++;
+                }
                 static const bool nostage = [] { const char * v = getenv("LLAMA_MOE_CACHE_DEFER_NOSTAGE"); return v && atoi(v) != 0; }();
                 // a layer can go several ubatches without a copy() (e.g. the last layer when a ubatch has no outputs);
                 // if its staging half was reused meanwhile, the staged bytes are gone: upload from the mmap instead
@@ -1802,6 +1827,32 @@ struct llama_moe_cache::impl {
                     worker_push(true, std::move(mr_ev));
                 } else {
                     llama_evict(mr_ev);
+                }
+            }
+        }
+
+        // i27: upload the other device's staged deferred fills now, while that device is idle
+        if (early_on && n_tok == 1) {
+            for (size_t jl = 0; jl < pend.size(); ++jl) {
+                if (pend[jl].empty() || layers[jl].ig < 0) {
+                    continue;
+                }
+                group & gj = groups[layers[jl].ig];
+                if (gj.id == g.id || !dstages[gj.id]) {
+                    continue;
+                }
+                ggml_backend_t bj = devices[gj.id].backend;
+                for (pending & p : pend[jl]) {
+                    if (p.early || gj.lru.key_of[p.s] != p.key || dstages[gj.id]->tok[p.half] != p.tok ||
+                        !p.done->load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    for (size_t ip = 0; ip < layers[jl].experts.size(); ++ip) {
+                        const size_t sz = layers[jl].experts[ip]->nb[2];
+                        ggml_backend_tensor_set_async(bj, gj.banks[ip], p.ptr[ip], (size_t) p.s*sz, sz);
+                    }
+                    p.early = true;
+                    n_commit_early++;
                 }
             }
         }
@@ -2203,6 +2254,8 @@ struct llama_moe_cache::impl {
                     a ? "on " : "off", shexp_graphs[a], shexp_pred_ok, shexp_pred_bad);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s ws-floor: mean avail at token start %.2f GiB (%zu tokens); cap set %zu, failed %zu, %.1f ms total\n",
                     a ? "on " : "off", ws_avail_n[a] ? ws_avail_sum[a]/ws_avail_n[a] : 0.0, ws_avail_n[a], ws_cap_set, ws_cap_fail, ws_cap_ms);
+                LLAMA_LOG_INFO("llama_moe_cache: A/B %s early commit: %zu early, %zu late in early-arm tokens\n",
+                    a ? "on " : "off", n_commit_early, n_commit_late);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s prompt ubatches: %zu, mean wall %.1f ms (PROMPT_ASYNC arm)\n",
                     a ? "on " : "off", lg_n[a], lg_n[a] ? lg_sum[a]*1000.0/lg_n[a] : 0.0);
                 if (a == 1 && !lg_recs.empty()) {
