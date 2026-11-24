@@ -2420,6 +2420,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                // llama-fn debug: LLAMA_NAN_CHECK=1 logs outputs with non-finite logits (position = output index in the batch)
+                static const bool nan_check = [] { const char * v = getenv("LLAMA_NAN_CHECK"); return v && atoi(v) != 0; }();
+                static int64_t n_ubatch_seen = 0;
+                n_ubatch_seen++;
+                if (nan_check) {
+                    ggml_backend_synchronize(backend_res);
+                    for (int64_t o = 0; o < n_outputs; ++o) {
+                        int64_t bad = 0;
+                        const float * row = logits_out + o*n_vocab;
+                        for (int64_t v = 0; v < n_vocab; ++v) { bad += !std::isfinite(row[v]); }
+                        if (bad > 0) {
+                            LLAMA_LOG_WARN("NAN_CHECK: ubatch %lld output %lld (batch output %lld): %lld non-finite logits
+",
+                                (long long) n_ubatch_seen, (long long) o, (long long) (n_outputs_prev + o), (long long) bad);
+                        }
+                    }
+                }
             }
         }
 

@@ -1568,7 +1568,8 @@ struct llama_moe_cache::impl {
                     n_commit_stale++; // the slot was given to another expert meanwhile
                     continue;
                 }
-                const bool staged = p.done->load(std::memory_order_acquire);
+                static const bool nostage = [] { const char * v = getenv("LLAMA_MOE_CACHE_DEFER_NOSTAGE"); return v && atoi(v) != 0; }();
+                const bool staged = !nostage && p.done->load(std::memory_order_acquire);
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w  = l.experts[ip];
                     const size_t        sz = w->nb[2];
