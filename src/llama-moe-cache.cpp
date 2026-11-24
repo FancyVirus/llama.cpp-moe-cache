@@ -445,6 +445,8 @@ struct llama_moe_cache::impl {
         int32_t e, s, key;
         std::vector<uint8_t *> ptr; // per expert tensor of the layer
         std::shared_ptr<std::atomic<bool>> done;
+        int     half = 0;   // staging half the copy went to
+        int64_t tok  = -1;  // ds.tok[half] when the copy was queued
     };
     std::vector<std::vector<pending>> pend; // per layer
     int64_t tok_gen  = 0;     // one-token ubatches so far
@@ -452,6 +454,7 @@ struct llama_moe_cache::impl {
     int64_t gen_run  = 0;     // consecutive one-token ubatches
     bool    defer_on = false; // arm of the current token
     size_t  n_deferred = 0, n_commit_staged = 0, n_commit_fallback = 0, n_commit_stale = 0, n_defer_full = 0;
+    size_t  n_commit_reused = 0; // commits whose staging half had been reused (uploaded from the mmap)
 
     // A/B bookkeeping: token period = layer-0 entry to the next layer-0 entry of consecutive one-token ubatches
     struct arm_stats {
@@ -1569,7 +1572,13 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 static const bool nostage = [] { const char * v = getenv("LLAMA_MOE_CACHE_DEFER_NOSTAGE"); return v && atoi(v) != 0; }();
-                const bool staged = !nostage && p.done->load(std::memory_order_acquire);
+                // a layer can go several ubatches without a copy() (e.g. the last layer when a ubatch has no outputs);
+                // if its staging half was reused meanwhile, the staged bytes are gone: upload from the mmap instead
+                const bool fresh  = dstages[g.id] && dstages[g.id]->tok[p.half] == p.tok;
+                const bool staged = !nostage && fresh && p.done->load(std::memory_order_acquire);
+                if (!fresh) {
+                    n_commit_reused++;
+                }
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w  = l.experts[ip];
                     const size_t        sz = w->nb[2];
@@ -1676,7 +1685,7 @@ struct llama_moe_cache::impl {
                 stage_done = std::make_shared<std::atomic<bool>>(false);
                 stage_out  = &ds.outstanding[h];
                 for (const auto & f : fills) {
-                    pending p { f.expert, f.slot, g.lru.key_of[f.slot], {}, stage_done };
+                    pending p { f.expert, f.slot, g.lru.key_of[f.slot], {}, stage_done, h, ds.tok[h] };
                     for (const ggml_tensor * w : l.experts) {
                         const size_t sz = w->nb[2];
                         uint8_t * dstp = ds.base + (size_t) h*ds.cap + ds.used[h];
@@ -1867,9 +1876,9 @@ struct llama_moe_cache::impl {
         log_tm("ubatch <= 8", tm_small);
         if (n_deferred > 0 || ab_block > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: deferred uploads: %zu deferred, committed %zu from staging, %zu fallback, %zu stale; "
-                "%zu tokens with staging full; staging copies %.2f ms per job (%zu jobs)\n",
+                "%zu tokens with staging full; staging copies %.2f ms per job (%zu jobs); %zu commits after their staging half was reused\n",
                 n_deferred, n_commit_staged, n_commit_fallback, n_commit_stale, n_defer_full,
-                io_n_stage ? io_stage_s*1000.0/io_n_stage : 0.0, io_n_stage);
+                io_n_stage ? io_stage_s*1000.0/io_n_stage : 0.0, io_n_stage, n_commit_reused);
         }
         if (ab_block > 0 && timing) {
             for (int a = 1; a >= 0; --a) {
