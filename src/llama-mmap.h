@@ -99,6 +99,9 @@ size_t llama_physical_memory();
 // Page faults (soft + hard) of this process so far, 0 if unknown (Windows only).
 size_t llama_page_fault_count();
 
+// Kernel-mode CPU time of this process so far, in ms (Windows only, 0 elsewhere).
+double llama_process_kernel_ms();
+
 // Unbuffered direct reads of byte ranges of mapped model files, bypassing the page cache (Windows only).
 // src is an address inside a llama_mmap view; buf must be 4096-aligned with room for llama_direct_span(size) bytes.
 // On success data points at the bytes of src inside buf.

@@ -1217,6 +1217,18 @@ void llama_evict(const llama_memory_ranges & mr) {
 #endif
 }
 
+double llama_process_kernel_ms() {
+#if defined(_WIN32)
+    FILETIME c, e, k, u;
+    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) {
+        return 0.0;
+    }
+    return (double) (((uint64_t) k.dwHighDateTime << 32) | k.dwLowDateTime)/10000.0;
+#else
+    return 0.0;
+#endif
+}
+
 size_t llama_page_fault_count() {
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS pmc;
