@@ -469,6 +469,7 @@ struct llama_moe_cache::impl {
 
     // i17: in the on arm the I/O worker takes prefetch and staging jobs before evicts (evicts only when nothing else waits)
     std::atomic<bool> worker_prio{false};
+    std::atomic<bool> worker_prio2{false}; // i18.2 (A/B bit 8): prefetch jobs first, then staging copies, then evicts
     // i17: robust A/B judging and the slow-token log
     // i16.1: arm fix - blocks count from the start of each request (gen_run) and the order flips every request, so every
     // in-request position gets both arms; LLAMA_MOE_CACHE_AB_WHAT selects what the arm switches (1 defer, 2 prio, 3 both)
@@ -477,7 +478,7 @@ struct llama_moe_cache::impl {
     int64_t req_n = 0;                 // requests seen (a non-generation ubatch after generation starts a new one)
     int64_t ab_prev_req = 0, ab_prev_pos = 0;
     bool    ab_prev_gen = false;       // the previous ubatch was a one-token ubatch (its period can be measured)
-    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 7 ? 1 : w; }();
+    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 15 ? 1 : w; }();
     // i18: LLAMA_MOE_CACHE_PF_COLD=N - skip the CPU-miss prefetch of experts the CPU split touched in the last N tokens
     // (their pages are likely still resident); on by itself with N > 0, or on the A/B arm with LLAMA_MOE_CACHE_AB_WHAT bit 4
     const int pf_cold_n = [] { const char * v = getenv("LLAMA_MOE_CACHE_PF_COLD"); return v ? std::max(0, atoi(v)) : 0; }();
@@ -485,6 +486,9 @@ struct llama_moe_cache::impl {
     std::vector<std::vector<int64_t>> last_cpu_tok; // [layer][expert] generated token that last computed it on the CPU
     double io_prefetch_arm_s[2] = {0, 0};            // worker prefetch time by arm of the pushing token, under io_mutex
     size_t io_n_prefetch_arm[2] = {0, 0};
+    double io_prefetch_lat_arm_s[2] = {0, 0}, io_stage_lat_arm_s[2] = {0, 0}; // push-to-done, by arm, under io_mutex
+    size_t io_n_stage_arm[2] = {0, 0};
+    double defer_spin_s = 0; // main thread waiting for a staging half to drain
     size_t pf_skipped_bytes[2] = {0, 0}, pf_pushed_bytes[2] = {0, 0}; // CPU-miss ranges skipped / pushed, by arm
     bool defer_sel = false;            // deferral is active for the current token
     // LLAMA_MOE_CACHE_TOKLOG=path: one CSV line per generated token (including tokens #1 and #2)
@@ -565,6 +569,7 @@ struct llama_moe_cache::impl {
             }
             defer_sel = defer_on && (ab_block == 0 || (ab_what & 1));
             worker_prio.store(defer_on && ab_block > 0 && (ab_what & 2), std::memory_order_relaxed);
+            worker_prio2.store(defer_on && ab_block > 0 && (ab_what & 8), std::memory_order_relaxed);
             pf_cold_on = pf_cold_n > 0 && (ab_block > 0 ? (defer_on && (ab_what & 4)) : true);
             ab_prev_valid = gen_run > 2; // the A/B statistic skips the first two tokens of each request
             ab_prev_arm   = defer_on;
@@ -575,6 +580,7 @@ struct llama_moe_cache::impl {
         } else {
             if (gen_run > 0) {
                 req_n++; // generation ended: the next prompt is a new request (a prompt arrives as a chunk and a 4-token tail)
+                tok_gen += pf_cold_n + 1; // i18.2: the prompt's reads churn RAM, so no stamp counts as recent across requests
             }
             gen_run       = 0;
             ab_prev_valid = false;
@@ -643,7 +649,8 @@ struct llama_moe_cache::impl {
                     io_threads.emplace_back([this] { worker_loop(); });
                 }
             }
-            io_jobs.push_back({ false, {}, std::chrono::steady_clock::now(), std::move(stage), std::move(done), outstanding });
+            io_jobs.push_back({ false, {}, std::chrono::steady_clock::now(), std::move(stage), std::move(done), outstanding,
+                ab_prev_gen ? (defer_on ? 1 : 0) : -1 });
             io_qmax = std::max(io_qmax, io_jobs.size());
         }
         io_cv.notify_one();
@@ -659,7 +666,23 @@ struct llama_moe_cache::impl {
                     return; // stop requested and the queue is drained
                 }
                 auto pick = io_jobs.begin();
-                if (worker_prio.load(std::memory_order_relaxed)) {
+                if (worker_prio2.load(std::memory_order_relaxed)) {
+                    auto first_stage = io_jobs.end();
+                    bool found = false;
+                    for (auto j = io_jobs.begin(); j != io_jobs.end(); ++j) {
+                        if (!j->evict && j->stage.empty()) {
+                            pick = j;
+                            found = true;
+                            break;
+                        }
+                        if (!j->stage.empty() && first_stage == io_jobs.end()) {
+                            first_stage = j;
+                        }
+                    }
+                    if (!found && first_stage != io_jobs.end()) {
+                        pick = first_stage;
+                    }
+                } else if (worker_prio.load(std::memory_order_relaxed)) {
                     for (auto j = io_jobs.begin(); j != io_jobs.end(); ++j) {
                         if (!j->evict) {
                             pick = j;
@@ -680,6 +703,10 @@ struct llama_moe_cache::impl {
                 std::lock_guard<std::mutex> lock(io_mutex);
                 io_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 io_n_stage++;
+                if (job.arm >= 0) {
+                    io_stage_lat_arm_s[job.arm] += std::chrono::duration<double>(std::chrono::steady_clock::now() - job.pushed).count();
+                    io_n_stage_arm[job.arm]++;
+                }
                 continue;
             }
             const auto t0 = std::chrono::steady_clock::now();
@@ -694,6 +721,7 @@ struct llama_moe_cache::impl {
             (job.evict ? io_n_evict : io_n_prefetch)++;
             if (!job.evict && job.arm >= 0) {
                 io_prefetch_arm_s[job.arm] += std::chrono::duration<double>(t1 - t0).count();
+                io_prefetch_lat_arm_s[job.arm] += std::chrono::duration<double>(t1 - job.pushed).count();
                 io_n_prefetch_arm[job.arm]++;
             }
             if (!job.evict) {
@@ -1536,6 +1564,9 @@ struct llama_moe_cache::impl {
                     mr_ev.push_back({ src_e, sz });
                 }
                 slots[p.e] = p.s;
+                if (!last_cpu_tok.empty()) {
+                    last_cpu_tok[il][p.e] = -1; // i18.2: its host pages are evicted below, so it is cold again
+                }
                 (staged ? n_commit_staged : n_commit_fallback)++;
             }
             pend[il].clear();
@@ -1567,9 +1598,11 @@ struct llama_moe_cache::impl {
             defer_stage & ds = *dstages[g.id];
             const int h = (int) (tok_gen & 1);
             if (ds.tok[h] != tok_gen) {
+                const auto ts = std::chrono::steady_clock::now();
                 while (ds.outstanding[h].load(std::memory_order_acquire) > 0) {
                     std::this_thread::yield(); // a staging job of two tokens ago is still copying
                 }
+                defer_spin_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
                 ds.used[h] = 0;
                 ds.tok[h]  = tok_gen;
             }
@@ -1863,7 +1896,11 @@ struct llama_moe_cache::impl {
                     "skipped %.1f MiB per token (cold-only N=%d)\n", a ? "on " : "off",
                     ntok ? io_prefetch_arm_s[a]*1000.0/ntok : 0.0, io_n_prefetch_arm[a],
                     ntok ? pf_pushed_bytes[a]/1048576.0/ntok : 0.0, ntok ? pf_skipped_bytes[a]/1048576.0/ntok : 0.0, pf_cold_n);
+                LLAMA_LOG_INFO("llama_moe_cache: A/B %s io: prefetch push-to-done %.3f ms per job, staging push-to-done %.3f ms per job (%zu jobs)\n",
+                    a ? "on " : "off", io_n_prefetch_arm[a] ? io_prefetch_lat_arm_s[a]*1000.0/io_n_prefetch_arm[a] : 0.0,
+                    io_n_stage_arm[a] ? io_stage_lat_arm_s[a]*1000.0/io_n_stage_arm[a] : 0.0, io_n_stage_arm[a]);
             }
+            LLAMA_LOG_INFO("llama_moe_cache: staging half-reuse wait %.1f ms total\n", defer_spin_s*1000.0);
         }
         log_tm("ubatch  > 8", tm_large);
         if (timing && tm_small.ubatches > 0 && (io_n_prefetch > 0 || io_n_evict > 0)) {
