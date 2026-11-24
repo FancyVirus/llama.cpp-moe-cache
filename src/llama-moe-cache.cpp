@@ -484,7 +484,14 @@ struct llama_moe_cache::impl {
     int64_t req_n = 0;                 // requests seen (a non-generation ubatch after generation starts a new one)
     int64_t ab_prev_req = 0, ab_prev_pos = 0;
     bool    ab_prev_gen = false;       // the previous ubatch was a one-token ubatch (its period can be measured)
-    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 127 ? 1 : w; }();
+    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 255 ? 1 : w; }();
+    // i21: A/B bit 128 switches work stealing in the one-token expert matmul (GGML_MMID_STEAL) per token, through the CPU
+    // backend's proc address; outside the A/B the env decides
+    void (*mmid_set_steal)(int) = [] {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
+        return reg ? (void (*)(int)) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_mmid_set_steal") : nullptr;
+    }();
+    size_t io_fast_jobs[2] = {0, 0}, io_cold_jobs[2] = {0, 0}; // i21 rider: prefetch jobs under / over 0.2 ms, by arm
     // i18.5 (LOSSY): LLAMA_MOE_CACHE_SKIP_RANK=R - a CPU-miss expert whose best rank among the ubatch's tokens is R or
     // worse (0 = highest router weight) is dropped: it reads a zero slot on the device and is not computed on the CPU,
     // so it contributes nothing and costs no read. Cached experts and deferred uploads are never dropped. A/B bit 32.
@@ -605,6 +612,9 @@ struct llama_moe_cache::impl {
             pf_cold_on = pf_cold_n > 0 && ((ab_block > 0 && (ab_what & 4)) ? defer_on : true);
             pf_ws_on   = (ab_block > 0 && (ab_what & 16)) ? defer_on : pf_ws_env;
             pf_read_on = pf_read_k > 0 && ((ab_block > 0 && (ab_what & 64)) ? defer_on : true);
+            if (mmid_set_steal && ab_block > 0 && (ab_what & 128)) {
+                mmid_set_steal(defer_on ? 1 : 0);
+            }
             ab_prev_valid = gen_run > 2; // the A/B statistic skips the first two tokens of each request
             ab_prev_arm   = defer_on;
             ab_prev_tok   = tok_gen;
@@ -621,6 +631,9 @@ struct llama_moe_cache::impl {
             ab_prev_gen   = false;
             defer_sel     = false;
             worker_prio.store(false, std::memory_order_relaxed);
+            if (mmid_set_steal && ab_block > 0 && (ab_what & 128)) {
+                mmid_set_steal(0);
+            }
         }
     }
 
@@ -782,6 +795,7 @@ struct llama_moe_cache::impl {
             (job.evict ? io_evict_s : io_prefetch_s) += std::chrono::duration<double>(t1 - t0).count();
             (job.evict ? io_n_evict : io_n_prefetch)++;
             if (!job.evict && job.arm >= 0) {
+                (std::chrono::duration<double>(t1 - t0).count() < 0.0002 ? io_fast_jobs : io_cold_jobs)[job.arm]++;
                 io_cold_read_bytes[job.arm] += cold_read;
                 io_prefetch_arm_s[job.arm] += std::chrono::duration<double>(t1 - t0).count();
                 io_prefetch_lat_arm_s[job.arm] += std::chrono::duration<double>(t1 - job.pushed).count();
@@ -2066,6 +2080,8 @@ struct llama_moe_cache::impl {
                     "skipped %.1f MiB per token (cold-only N=%d)\n", a ? "on " : "off",
                     ntok ? io_prefetch_arm_s[a]*1000.0/ntok : 0.0, io_n_prefetch_arm[a],
                     ntok ? pf_pushed_bytes[a]/1048576.0/ntok : 0.0, ntok ? pf_skipped_bytes[a]/1048576.0/ntok : 0.0, pf_cold_n);
+                LLAMA_LOG_INFO("llama_moe_cache: A/B %s io: prefetch jobs < 0.2 ms %zu, >= 0.2 ms %zu\n",
+                    a ? "on " : "off", io_fast_jobs[a], io_cold_jobs[a]);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s io: cached-read cold %.1f MiB per token (PF_READ=%d)\n",
                     a ? "on " : "off", ntok ? io_cold_read_bytes[a]/1048576.0/ntok : 0.0, pf_read_k);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s io: working-set filter checked %.1f MiB, skipped %.1f MiB per token\n",

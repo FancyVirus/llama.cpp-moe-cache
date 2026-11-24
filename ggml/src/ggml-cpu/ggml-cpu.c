@@ -1590,7 +1590,14 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 }
 
 // llama-fn i14.1: GGML_MMID_STEAL=1 splits one-token expert matmuls into 4 chunks per thread (work stealing); off by default
+// llama-fn i21: settable at runtime through the CPU backend's proc address "ggml_cpu_mmid_set_steal" (-1 = use the env)
+static volatile int g_mmid_steal_override = -1;
+void ggml_cpu_mmid_set_steal(int v) { g_mmid_steal_override = v; }
+
 static bool ggml_mmid_steal(void) {
+    if (g_mmid_steal_override >= 0) {
+        return g_mmid_steal_override != 0;
+    }
     static int v = -1; // benign race: every thread computes the same value
     if (v < 0) {
         const char * e = getenv("GGML_MMID_STEAL");
