@@ -432,6 +432,8 @@ struct llama_moe_cache::impl {
     // pageable-memory staging copy on this thread. LLAMA_MOE_CACHE_DEFER=1 enables it; LLAMA_MOE_CACHE_AB=N alternates
     // on/off in blocks of N generated tokens and logs both arms (needs LLAMA_MOE_CACHE_TIMERS=1 for the timing part)
     const int  ab_block  = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB"); return v ? std::max(0, atoi(v)) : 0; }();
+    // i23.1: LLAMA_MOE_CACHE_AB_FLIP=1 inverts the per-request parity, so a pair of runs (0 and 1) gives every request both orders
+    const int  ab_flip   = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_FLIP"); return v != nullptr && atoi(v) != 0 ? 1 : 0; }();
     const bool defer_env = [] { const char * v = getenv("LLAMA_MOE_CACHE_DEFER"); return v != nullptr && atoi(v) != 0; }();
     struct defer_stage {
         ggml_backend_buffer_ptr buf;
@@ -618,7 +620,7 @@ struct llama_moe_cache::impl {
             gen_run++;
             if (ab_block > 0) {
                 // blocks from the start of the request, order on-off-off-on, flipped on odd requests
-                defer_on = ab_arm_of((size_t) ((gen_run - 1)/ab_block)) != (bool) (req_n & 1);
+                defer_on = ab_arm_of((size_t) ((gen_run - 1)/ab_block)) != (bool) ((req_n + ab_flip) & 1);
             } else {
                 defer_on = defer_env;
             }
@@ -2273,7 +2275,7 @@ bool llama_moe_cache::shexp_early(int64_t n_tokens) const {
             return false;
         }
         // the arm on_new_ubatch will give this token: gen_run is still the previous count here
-        const bool arm = p.ab_arm_of((size_t) (p.gen_run/p.ab_block)) != (bool) (p.req_n & 1);
+        const bool arm = p.ab_arm_of((size_t) (p.gen_run/p.ab_block)) != (bool) ((p.req_n + p.ab_flip) & 1);
         p.shexp_pred = arm ? 1 : 0;
         p.shexp_graphs[arm ? 1 : 0]++;
         return arm;
