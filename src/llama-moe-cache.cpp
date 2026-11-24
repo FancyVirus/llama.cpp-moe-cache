@@ -451,6 +451,8 @@ struct llama_moe_cache::impl {
     std::vector<std::vector<pending>> pend; // per layer
     int64_t tok_gen  = 0;     // one-token ubatches so far
     int32_t last_il_any = -1;
+    bool    ubatch_signalled = false; // llama_context calls begin_ubatch() before each ubatch (looped layers revisit il)
+    bool    ubatch_started   = false;
     int64_t gen_run  = 0;     // consecutive one-token ubatches
     bool    defer_on = false; // arm of the current token
     size_t  n_deferred = 0, n_commit_staged = 0, n_commit_fallback = 0, n_commit_stale = 0, n_defer_full = 0;
@@ -1517,14 +1519,17 @@ struct llama_moe_cache::impl {
 
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
         const int64_t n_tok  = sel->src[0]->ne[1];
-        if (!(last_il_any >= 0 && il > last_il_any)) {
+        // a new ubatch: signalled by llama_context (begin_ubatch); without that signal, inferred from the layer order
+        const bool new_ub = ubatch_signalled ? ubatch_started : !(last_il_any >= 0 && il > last_il_any);
+        ubatch_started = false;
+        if (new_ub) {
             on_new_ubatch(n_tok, t_entry);
         }
         last_il_any = il;
 
         timers & tm = sel->src[0]->ne[1] <= 8 ? tm_small : tm_large;
         if (timing) {
-            if (tm_last_il >= 0 && il > tm_last_il) {
+            if (!new_ub && tm_last_il >= 0) {
                 const double gap = std::chrono::duration<double>(t_entry - tm_last_exit).count();
                 tm.between += gap;
                 if (n_tok == 1 && gap > tok_max_between) {
@@ -2007,7 +2012,18 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
 }
 
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
-    const int32_t il = layer.il;
+    // looped architectures (e.g. inkling2_loop) number the extra passes as virtual layers past the physical ones; the
+    // cache is per physical layer, which the binding of the layer's expert tensor names
+    int32_t il = layer.il;
+    for (ggml_tensor * w : { layer.down_exps, layer.gate_up_exps, layer.up_exps, layer.gate_exps }) {
+        if (w != nullptr) {
+            const auto it = pimpl->bindings.find(w);
+            if (it != pimpl->bindings.end()) {
+                il = it->second.il;
+            }
+            break;
+        }
+    }
     ggml_context * ctx0 = g.ctx0;
 
     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
@@ -2078,6 +2094,11 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     }
 
     return experts;
+}
+
+void llama_moe_cache::begin_ubatch() {
+    pimpl->ubatch_signalled = true;
+    pimpl->ubatch_started   = true;
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
