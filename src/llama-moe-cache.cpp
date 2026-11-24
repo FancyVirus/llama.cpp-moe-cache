@@ -497,6 +497,12 @@ struct llama_moe_cache::impl {
     // (their pages are likely still resident); on by itself with N > 0, or on the A/B arm with LLAMA_MOE_CACHE_AB_WHAT bit 4
     const int pf_cold_n = [] { const char * v = getenv("LLAMA_MOE_CACHE_PF_COLD"); return v ? std::max(0, atoi(v)) : 0; }();
     bool   pf_cold_on = false;
+    // i19: LLAMA_MOE_CACHE_PF_WS=1 - before the worker prefetch, drop the CPU-miss ranges whose sampled pages (first,
+    // middle, last) are already in the working set: PrefetchVirtualMemory would only walk them. A/B bit 16.
+    const bool pf_ws_env = [] { const char * v = getenv("LLAMA_MOE_CACHE_PF_WS"); return v != nullptr && atoi(v) != 0; }();
+    bool   pf_ws_on = false;
+    size_t pf_ws_skipped[2] = {0, 0}, pf_ws_checked[2] = {0, 0}; // bytes, by arm (generation tokens)
+    std::vector<uint8_t> ws_resident;
     std::vector<std::vector<int64_t>> last_cpu_tok; // [layer][expert] generated token that last computed it on the CPU
     double io_prefetch_arm_s[2] = {0, 0};            // worker prefetch time by arm of the pushing token, under io_mutex
     size_t io_n_prefetch_arm[2] = {0, 0};
@@ -590,6 +596,7 @@ struct llama_moe_cache::impl {
             worker_prio.store(defer_on && ab_block > 0 && (ab_what & 2), std::memory_order_relaxed);
             worker_prio2.store(defer_on && ab_block > 0 && (ab_what & 8), std::memory_order_relaxed);
             pf_cold_on = pf_cold_n > 0 && ((ab_block > 0 && (ab_what & 4)) ? defer_on : true);
+            pf_ws_on   = (ab_block > 0 && (ab_what & 16)) ? defer_on : pf_ws_env;
             ab_prev_valid = gen_run > 2; // the A/B statistic skips the first two tokens of each request
             ab_prev_arm   = defer_on;
             ab_prev_tok   = tok_gen;
@@ -1778,6 +1785,20 @@ struct llama_moe_cache::impl {
                 for (const auto & r : mr)     { tm.prefetch_bytes += r.size; }
                 for (const auto & r : mr_cpu) { tm.prefetch_bytes += r.size; }
             }
+            if (pf_ws_on && to_worker && n_tok == 1 && !mr_cpu.empty()) {
+                llama_ranges_resident(mr_cpu, ws_resident);
+                const int a = defer_on ? 1 : 0;
+                size_t k = 0;
+                for (size_t i = 0; i < mr_cpu.size(); ++i) {
+                    pf_ws_checked[a] += mr_cpu[i].size;
+                    if (ws_resident[i]) {
+                        pf_ws_skipped[a] += mr_cpu[i].size;
+                    } else {
+                        mr_cpu[k++] = mr_cpu[i];
+                    }
+                }
+                mr_cpu.resize(k);
+            }
             if (!mr_cpu.empty()) {
                 worker_push(false, std::move(mr_cpu));
             }
@@ -1992,6 +2013,8 @@ struct llama_moe_cache::impl {
                     "skipped %.1f MiB per token (cold-only N=%d)\n", a ? "on " : "off",
                     ntok ? io_prefetch_arm_s[a]*1000.0/ntok : 0.0, io_n_prefetch_arm[a],
                     ntok ? pf_pushed_bytes[a]/1048576.0/ntok : 0.0, ntok ? pf_skipped_bytes[a]/1048576.0/ntok : 0.0, pf_cold_n);
+                LLAMA_LOG_INFO("llama_moe_cache: A/B %s io: working-set filter checked %.1f MiB, skipped %.1f MiB per token\n",
+                    a ? "on " : "off", ntok ? pf_ws_checked[a]/1048576.0/ntok : 0.0, ntok ? pf_ws_skipped[a]/1048576.0/ntok : 0.0);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s io: prefetch push-to-done %.3f ms per job, staging push-to-done %.3f ms per job (%zu jobs)\n",
                     a ? "on " : "off", io_n_prefetch_arm[a] ? io_prefetch_lat_arm_s[a]*1000.0/io_n_prefetch_arm[a] : 0.0,
                     io_n_stage_arm[a] ? io_stage_lat_arm_s[a]*1000.0/io_n_stage_arm[a] : 0.0, io_n_stage_arm[a]);

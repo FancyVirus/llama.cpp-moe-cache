@@ -99,6 +99,10 @@ size_t llama_physical_memory();
 // Page faults (soft + hard) of this process so far, 0 if unknown (Windows only).
 size_t llama_page_fault_count();
 
+// For each range: true if its first, middle and last pages are in this process's working set (Windows only; false
+// elsewhere or on error). One batched query for all ranges.
+void llama_ranges_resident(const llama_memory_ranges & mr, std::vector<uint8_t> & resident);
+
 // Kernel-mode CPU time of this process so far, in ms (Windows only, 0 elsewhere).
 double llama_process_kernel_ms();
 

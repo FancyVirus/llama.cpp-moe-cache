@@ -1217,6 +1217,30 @@ void llama_evict(const llama_memory_ranges & mr) {
 #endif
 }
 
+void llama_ranges_resident(const llama_memory_ranges & mr, std::vector<uint8_t> & resident) {
+    resident.assign(mr.size(), 0);
+#if defined(_WIN32)
+    static thread_local std::vector<PSAPI_WORKING_SET_EX_INFORMATION> q;
+    q.resize(mr.size()*3);
+    const uintptr_t page = 4096;
+    for (size_t i = 0; i < mr.size(); ++i) {
+        const uintptr_t a = (uintptr_t) mr[i].addr;
+        const uintptr_t b = a + (mr[i].size ? mr[i].size - 1 : 0);
+        q[3*i + 0].VirtualAddress = (PVOID) (a & ~(page - 1));
+        q[3*i + 1].VirtualAddress = (PVOID) (((a + b)/2) & ~(page - 1));
+        q[3*i + 2].VirtualAddress = (PVOID) (b & ~(page - 1));
+    }
+    if (q.empty() || !K32QueryWorkingSetEx(GetCurrentProcess(), q.data(), (DWORD) (q.size()*sizeof(q[0])))) {
+        return;
+    }
+    for (size_t i = 0; i < mr.size(); ++i) {
+        resident[i] = q[3*i].VirtualAttributes.Valid && q[3*i + 1].VirtualAttributes.Valid && q[3*i + 2].VirtualAttributes.Valid;
+    }
+#else
+    GGML_UNUSED(mr);
+#endif
+}
+
 double llama_process_kernel_ms() {
 #if defined(_WIN32)
     FILETIME c, e, k, u;
