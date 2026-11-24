@@ -22,6 +22,8 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <atomic>
+#include <memory>
 
 namespace {
 
@@ -402,6 +404,10 @@ struct llama_moe_cache::impl {
         bool evict;
         llama_memory_ranges mr;
         std::chrono::steady_clock::time_point pushed;
+        // i16: copies into pinned staging (dst, src); done is set and *outstanding decremented when they are complete
+        std::vector<std::pair<uint8_t *, llama_memory_range>> stage;
+        std::shared_ptr<std::atomic<bool>> done;
+        std::atomic<int> * outstanding = nullptr;
     };
     // i15: LLAMA_MOE_CACHE_IO_THREADS = number of I/O workers (default 1); with several, the CPU-miss prefetch of each
     // expert tensor is its own job, so reads of one layer run at queue depth > 1
@@ -414,6 +420,118 @@ struct llama_moe_cache::impl {
     double                  io_prefetch_s = 0, io_evict_s = 0; // worker-side time, under io_mutex
     double                  io_prefetch_lat_s = 0;             // push-to-done of the prefetch jobs (queueing + read)
     size_t                  io_n_prefetch = 0, io_n_evict = 0;
+    double                  io_stage_s = 0;
+    size_t                  io_n_stage = 0;
+
+    // i16: deferred uploads. A fill of a one-token ubatch is computed on the CPU this token (its slot is reserved), a worker
+    // copies it from the mmap into pinned staging, and the next copy() of the layer uploads it from there without the
+    // pageable-memory staging copy on this thread. LLAMA_MOE_CACHE_DEFER=1 enables it; LLAMA_MOE_CACHE_AB=N alternates
+    // on/off in blocks of N generated tokens and logs both arms (needs LLAMA_MOE_CACHE_TIMERS=1 for the timing part)
+    const int  ab_block  = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB"); return v ? std::max(0, atoi(v)) : 0; }();
+    const bool defer_env = [] { const char * v = getenv("LLAMA_MOE_CACHE_DEFER"); return v != nullptr && atoi(v) != 0; }();
+    struct defer_stage {
+        ggml_backend_buffer_ptr buf;
+        uint8_t * base = nullptr;
+        size_t    cap  = 0;           // per half
+        size_t    used[2] = {0, 0};
+        int64_t   tok[2]  = {-1, -1}; // generated token that last reset the half
+        std::atomic<int> outstanding[2];
+    };
+    std::vector<std::unique_ptr<defer_stage>> dstages; // per device, null if none
+    struct pending {
+        int32_t e, s, key;
+        std::vector<uint8_t *> ptr; // per expert tensor of the layer
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<std::vector<pending>> pend; // per layer
+    int64_t tok_gen  = 0;     // one-token ubatches so far
+    int32_t last_il_any = -1;
+    int64_t gen_run  = 0;     // consecutive one-token ubatches
+    bool    defer_on = false; // arm of the current token
+    size_t  n_deferred = 0, n_commit_staged = 0, n_commit_fallback = 0, n_commit_stale = 0, n_defer_full = 0;
+
+    // A/B bookkeeping: token period = layer-0 entry to the next layer-0 entry of consecutive one-token ubatches
+    struct arm_stats {
+        std::vector<double> periods; // s
+        double upload = 0, prefetch = 0, between = 0, sum = 0; // s
+        size_t faults = 0;
+    };
+    arm_stats arms[2]; // [0] off, [1] on
+    std::vector<std::pair<double, int>> blocks; // per block: summed period, count
+    bool    ab_prev_valid = false;
+    bool    ab_prev_arm   = false;
+    int64_t ab_prev_tok   = 0;
+    std::chrono::steady_clock::time_point ab_prev_start;
+    timers ab_snap; // tm_small at the last boundary
+
+    // a new ubatch starts: A/B accounting of the token that just ended, then the arm of this one
+    void on_new_ubatch(int64_t n_tok, std::chrono::steady_clock::time_point t) {
+        if (timing && ab_block > 0) {
+            if (n_tok == 1 && ab_prev_valid) {
+                const double per = std::chrono::duration<double>(t - ab_prev_start).count();
+                arm_stats & a = arms[ab_prev_arm ? 1 : 0];
+                a.periods.push_back(per);
+                a.upload   += tm_small.upload   - ab_snap.upload;
+                a.prefetch += tm_small.prefetch - ab_snap.prefetch;
+                a.between  += tm_small.between  - ab_snap.between;
+                a.sum      += (tm_small.scan + tm_small.sync + tm_small.plan + tm_small.prefetch + tm_small.upload + tm_small.evict + tm_small.between)
+                            - (ab_snap.scan + ab_snap.sync + ab_snap.plan + ab_snap.prefetch + ab_snap.upload + ab_snap.evict + ab_snap.between);
+                a.faults   += tm_small.faults - ab_snap.faults;
+                const size_t b = (size_t) ((ab_prev_tok - 1)/ab_block);
+                if (blocks.size() <= b) {
+                    blocks.resize(b + 1, { 0.0, 0 });
+                }
+                blocks[b].first  += per;
+                blocks[b].second += 1;
+            }
+            ab_snap       = tm_small;
+            ab_prev_start = t;
+        }
+        if (n_tok == 1) {
+            tok_gen++;
+            gen_run++;
+            defer_on      = ab_block > 0 ? ((tok_gen - 1)/ab_block) % 2 == 0 : defer_env;
+            ab_prev_valid = gen_run > 2; // skip the first two tokens of each request
+            ab_prev_arm   = defer_on;
+            ab_prev_tok   = tok_gen;
+        } else {
+            gen_run       = 0;
+            ab_prev_valid = false;
+        }
+    }
+
+    void init_defer() {
+        pend.resize(layers.size());
+        if (!defer_env && ab_block == 0) {
+            return;
+        }
+        size_t cap = (size_t) 64 << 20;
+        if (const char * v = getenv("LLAMA_MOE_CACHE_DEFER_MIB"); v != nullptr && *v != '\0') {
+            cap = (size_t) std::max(8LL, atoll(v)) << 20;
+        }
+        dstages.resize(devices.size());
+        for (size_t id = 0; id < devices.size(); ++id) {
+            if (!devices[id].buf) {
+                continue;
+            }
+            ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[id].backend));
+            if (hbt == nullptr) {
+                continue;
+            }
+            auto ds = std::make_unique<defer_stage>();
+            ds->buf.reset(ggml_backend_buft_alloc_buffer(hbt, 2*cap + 4096));
+            if (!ds->buf) {
+                continue;
+            }
+            ds->base = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(ds->buf.get()), 4096);
+            ds->cap  = cap;
+            ds->outstanding[0] = 0;
+            ds->outstanding[1] = 0;
+            dstages[id] = std::move(ds);
+        }
+        LLAMA_LOG_INFO("llama_moe_cache: deferred uploads through 2 x %zu MiB pinned staging per GPU (%s)\n", cap >> 20,
+            ab_block > 0 ? "A/B blocks" : "on");
+    }
 
     void worker_push(bool evict, llama_memory_ranges && mr) {
         {
@@ -423,7 +541,22 @@ struct llama_moe_cache::impl {
                     io_threads.emplace_back([this] { worker_loop(); });
                 }
             }
-            io_jobs.push_back({ evict, std::move(mr), std::chrono::steady_clock::now() });
+            io_jobs.push_back({ evict, std::move(mr), std::chrono::steady_clock::now(), {}, nullptr, nullptr });
+        }
+        io_cv.notify_one();
+    }
+
+    void worker_push_stage(std::vector<std::pair<uint8_t *, llama_memory_range>> && stage, std::shared_ptr<std::atomic<bool>> done,
+            std::atomic<int> * outstanding) {
+        outstanding->fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lock(io_mutex);
+            if (io_threads.empty()) {
+                for (int i = 0; i < io_n_threads; ++i) {
+                    io_threads.emplace_back([this] { worker_loop(); });
+                }
+            }
+            io_jobs.push_back({ false, {}, std::chrono::steady_clock::now(), std::move(stage), std::move(done), outstanding });
         }
         io_cv.notify_one();
     }
@@ -439,6 +572,18 @@ struct llama_moe_cache::impl {
                 }
                 job = std::move(io_jobs.front());
                 io_jobs.pop_front();
+            }
+            if (!job.stage.empty()) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (const auto & c : job.stage) {
+                    memcpy(c.first, c.second.addr, c.second.size);
+                }
+                job.done->store(true, std::memory_order_release);
+                job.outstanding->fetch_sub(1, std::memory_order_release);
+                std::lock_guard<std::mutex> lock(io_mutex);
+                io_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                io_n_stage++;
+                continue;
             }
             const auto t0 = std::chrono::steady_clock::now();
             if (job.evict) {
@@ -869,6 +1014,7 @@ struct llama_moe_cache::impl {
         }
         if (!no_alloc) {
             init_direct();
+            init_defer();
             if (const char * path = getenv("LLAMA_MOE_CACHE_PROFILE_IN"); path != nullptr && *path != '\0') {
                 prefill(path);
             }
@@ -1221,6 +1367,11 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(sel->op == GGML_OP_RESHAPE); // of the [n_expert_used, n_tokens] ids, see build_lookup
 
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
+        const int64_t n_tok  = sel->src[0]->ne[1];
+        if (!(last_il_any >= 0 && il > last_il_any)) {
+            on_new_ubatch(n_tok, t_entry);
+        }
+        last_il_any = il;
 
         timers & tm = sel->src[0]->ne[1] <= 8 ? tm_small : tm_large;
         if (timing) {
@@ -1254,9 +1405,87 @@ struct llama_moe_cache::impl {
             l.cpu_acc = acc & 0xffff;
             return (size_t) (acc >> 16);
         };
+        const bool to_worker = async_io && n_tok <= 8;
+
+        // i16: upload the fills deferred by the last ubatch, before plan() so that they count as hits
+        size_t commit_bytes = 0;
+        if (!pend[il].empty()) {
+            int32_t * slots = g.lru.slot_map[il];
+            llama_memory_ranges mr_ev;
+            for (const pending & p : pend[il]) {
+                if (g.lru.key_of[p.s] != p.key) {
+                    n_commit_stale++; // the slot was given to another expert meanwhile
+                    continue;
+                }
+                const bool staged = p.done->load(std::memory_order_acquire);
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w  = l.experts[ip];
+                    const size_t        sz = w->nb[2];
+                    const uint8_t * src_e  = (const uint8_t *) w->data + (size_t) p.e*sz;
+                    ggml_backend_tensor_set_async(backend, g.banks[ip], staged ? p.ptr[ip] : src_e, (size_t) p.s*sz, sz);
+                    commit_bytes += sz;
+                    mr_ev.push_back({ src_e, sz });
+                }
+                slots[p.e] = p.s;
+                (staged ? n_commit_staged : n_commit_fallback)++;
+            }
+            pend[il].clear();
+            if (!mr_ev.empty()) {
+                if (to_worker) {
+                    worker_push(true, std::move(mr_ev));
+                } else {
+                    llama_evict(mr_ev);
+                }
+            }
+        }
+
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids.data(), ids.size(), n_tok, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+        }
+
+        // i16: defer this token's fills: computed on the CPU now (a zero slot each), staged by the worker, uploaded next time
+        std::vector<std::pair<uint8_t *, llama_memory_range>> stage_job;
+        std::shared_ptr<std::atomic<bool>> stage_done;
+        std::atomic<int> * stage_out = nullptr;
+        if (defer_on && n_tok == 1 && has_cpu && to_worker && !direct && !fills.empty() &&
+                g.id < (int) dstages.size() && dstages[g.id] && cpu.size() + fills.size() <= (size_t) n_zero) {
+            defer_stage & ds = *dstages[g.id];
+            const int h = (int) (tok_gen & 1);
+            if (ds.tok[h] != tok_gen) {
+                while (ds.outstanding[h].load(std::memory_order_acquire) > 0) {
+                    std::this_thread::yield(); // a staging job of two tokens ago is still copying
+                }
+                ds.used[h] = 0;
+                ds.tok[h]  = tok_gen;
+            }
+            size_t need = 0;
+            for (const ggml_tensor * w : l.experts) {
+                need += GGML_PAD(w->nb[2], 256)*fills.size();
+            }
+            if (ds.used[h] + need <= ds.cap) {
+                int32_t * slots = g.lru.slot_map[il];
+                stage_done = std::make_shared<std::atomic<bool>>(false);
+                stage_out  = &ds.outstanding[h];
+                for (const auto & f : fills) {
+                    pending p { f.expert, f.slot, g.lru.key_of[f.slot], {}, stage_done };
+                    for (const ggml_tensor * w : l.experts) {
+                        const size_t sz = w->nb[2];
+                        uint8_t * dstp = ds.base + (size_t) h*ds.cap + ds.used[h];
+                        ds.used[h] += GGML_PAD(sz, 256);
+                        p.ptr.push_back(dstp);
+                        stage_job.push_back({ dstp, { (const uint8_t *) w->data + (size_t) f.expert*sz, sz } });
+                    }
+                    const int32_t z = (int32_t) cpu.size();
+                    slots[f.expert] = g.lru.n_slots + z;
+                    cpu.push_back({ f.expert, g.lru.n_slots + z });
+                    pend[il].push_back(std::move(p));
+                }
+                n_deferred += fills.size();
+                fills.clear();
+            } else {
+                n_defer_full++;
+            }
         }
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
@@ -1275,7 +1504,6 @@ struct llama_moe_cache::impl {
         // call: large concurrent reads instead of single-thread 4K faults inside the uploads and the CPU matmul
         // i14: in generation-sized ubatches the CPU-miss ranges go to the worker first (the matmul waits on in-flight pages
         // instead of the whole read blocking here); the upload ranges stay synchronous so the uploads never take 4K faults
-        const bool to_worker = async_io && sel->src[0]->ne[1] <= 8;
         if ((!direct && !fills.empty()) || !cpu.empty()) {
             llama_memory_ranges mr, mr_cpu;
             mr.reserve(l.experts.size()*(fills.size() + cpu.size()));
@@ -1305,6 +1533,9 @@ struct llama_moe_cache::impl {
             if (!mr.empty()) {
                 llama_prefetch(std::move(mr));
             }
+        }
+        if (!stage_job.empty()) {
+            worker_push_stage(std::move(stage_job), stage_done, stage_out);
         }
         lap(tm.prefetch);
 
@@ -1361,7 +1592,7 @@ struct llama_moe_cache::impl {
         st.hits   += n_hit;
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
-        st.bytes  += bytes;
+        st.bytes  += bytes + commit_bytes;
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
@@ -1400,6 +1631,51 @@ struct llama_moe_cache::impl {
                 (double) t.faults/t.ubatches);
         };
         log_tm("ubatch <= 8", tm_small);
+        if (n_deferred > 0 || ab_block > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: deferred uploads: %zu deferred, committed %zu from staging, %zu fallback, %zu stale; "
+                "%zu tokens with staging full; staging copies %.2f ms per job (%zu jobs)\n",
+                n_deferred, n_commit_staged, n_commit_fallback, n_commit_stale, n_defer_full,
+                io_n_stage ? io_stage_s*1000.0/io_n_stage : 0.0, io_n_stage);
+        }
+        if (ab_block > 0 && timing) {
+            for (int a = 1; a >= 0; --a) {
+                const arm_stats & s = arms[a];
+                if (s.periods.empty()) {
+                    continue;
+                }
+                std::vector<double> v = s.periods;
+                std::sort(v.begin(), v.end());
+                double sum = 0;
+                for (double x : v) { sum += x; }
+                const double n = (double) v.size();
+                LLAMA_LOG_INFO("llama_moe_cache: A/B %s: %zu tokens, period mean %.2f ms, median %.2f ms; per token: upload %.2f, prefetch %.2f, "
+                    "between %.2f, copy-timer sum %.2f ms, page faults %.0f\n",
+                    a ? "on " : "off", v.size(), sum*1000.0/n, v[v.size()/2]*1000.0, s.upload*1000.0/n, s.prefetch*1000.0/n,
+                    s.between*1000.0/n, s.sum*1000.0/n, (double) s.faults/n);
+            }
+            // paired difference of adjacent blocks: block 2k (on) minus block 2k+1 (off)
+            std::vector<double> d;
+            for (size_t b = 0; b + 1 < blocks.size(); b += 2) {
+                if (blocks[b].second > 0 && blocks[b + 1].second > 0) {
+                    d.push_back(blocks[b].first/blocks[b].second - blocks[b + 1].first/blocks[b + 1].second);
+                }
+            }
+            if (d.size() >= 2) {
+                double m = 0;
+                for (double x : d) { m += x; }
+                m /= d.size();
+                double var = 0;
+                for (double x : d) { var += (x - m)*(x - m); }
+                var /= (d.size() - 1);
+                const double se = std::sqrt(var/d.size());
+                double off_sum = 0;
+                size_t off_n = 0;
+                for (size_t b = 1; b < blocks.size(); b += 2) { off_sum += blocks[b].first; off_n += blocks[b].second; }
+                const double off_mean = off_n ? off_sum/off_n : 0.0;
+                LLAMA_LOG_INFO("llama_moe_cache: A/B paired (on - off): %zu block pairs, mean %+.2f ms, SE %.2f ms (%.1f SE), %+.1f%% of the off period\n",
+                    d.size(), m*1000.0, se*1000.0, se > 0 ? m/se : 0.0, off_mean > 0 ? 100.0*m/off_mean : 0.0);
+            }
+        }
         log_tm("ubatch  > 8", tm_large);
         if (timing && tm_small.ubatches > 0 && (io_n_prefetch > 0 || io_n_evict > 0)) {
             LLAMA_LOG_INFO("llama_moe_cache: timers io worker (%d threads): %zu prefetch jobs, %zu evict jobs; ms per ubatch <= 8: prefetch %.2f, evict %.2f "
