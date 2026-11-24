@@ -2431,8 +2431,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         const float * row = logits_out + o*n_vocab;
                         for (int64_t v = 0; v < n_vocab; ++v) { bad += !std::isfinite(row[v]); }
                         if (bad > 0) {
-                            LLAMA_LOG_WARN("NAN_CHECK: ubatch %lld output %lld (batch output %lld): %lld non-finite logits
-",
+                            LLAMA_LOG_WARN("NAN_CHECK: ubatch %lld output %lld (batch output %lld): %lld non-finite logits\n",
                                 (long long) n_ubatch_seen, (long long) o, (long long) (n_outputs_prev + o), (long long) bad);
                         }
                     }
