@@ -24,6 +24,8 @@
 #include <thread>
 #include <atomic>
 #include <memory>
+#include <map>
+#include <array>
 
 namespace {
 
@@ -467,7 +469,19 @@ struct llama_moe_cache::impl {
     // i17: in the on arm the I/O worker takes prefetch and staging jobs before evicts (evicts only when nothing else waits)
     std::atomic<bool> worker_prio{false};
     // i17: robust A/B judging and the slow-token log
-    std::vector<std::pair<size_t, double>> tok_periods; // (block, period s) of every counted token
+    // i16.1: arm fix - blocks count from the start of each request (gen_run) and the order flips every request, so every
+    // in-request position gets both arms; LLAMA_MOE_CACHE_AB_WHAT selects what the arm switches (1 defer, 2 prio, 3 both)
+    struct tok_rec { int64_t req; int64_t pos_block; bool arm; double period; };
+    std::vector<tok_rec> tok_periods;  // every counted token (position > 2 in its request)
+    int64_t req_n = 0;                 // requests seen (a non-generation ubatch after generation starts a new one)
+    int64_t ab_prev_req = 0, ab_prev_pos = 0;
+    bool    ab_prev_gen = false;       // the previous ubatch was a one-token ubatch (its period can be measured)
+    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 3 ? 1 : w; }();
+    bool defer_sel = false;            // deferral is active for the current token
+    // LLAMA_MOE_CACHE_TOKLOG=path: one CSV line per generated token (including tokens #1 and #2)
+    FILE * toklog = [] { const char * v = getenv("LLAMA_MOE_CACHE_TOKLOG"); FILE * f = v && *v ? fopen(v, "w") : nullptr;
+        if (f) { fprintf(f, "req,pos,arm,period_ms,sync_ms,prefetch_ms,upload_ms,evict_ms,between_ms,rest_ms,faults,fills,cpu_misses,io_qmax,max_between_ms,max_between_layer\n"); }
+        return f; }();
     size_t  tok_fills_n = 0, tok_cpu_n = 0;             // misses of the current token (before deferral)
     double  tok_max_between = 0;                        // largest single-layer gap of the current token, s
     int32_t tok_max_between_il = -1;
@@ -475,42 +489,47 @@ struct llama_moe_cache::impl {
     size_t  n_slow_logged = 0;
     static bool ab_arm_of(size_t b) { return b % 4 == 0 || b % 4 == 3; } // blocks on, off, off, on, ...
 
-    // a new ubatch starts: A/B accounting of the token that just ended, then the arm of this one
+    // a new ubatch starts: A/B accounting and the CSV line of the token that just ended, then the arm of this one
     void on_new_ubatch(int64_t n_tok, std::chrono::steady_clock::time_point t) {
-        if (timing && ab_block > 0) {
-            if (n_tok == 1 && ab_prev_valid) {
-                const double per = std::chrono::duration<double>(t - ab_prev_start).count();
-                arm_stats & a = arms[ab_prev_arm ? 1 : 0];
-                a.periods.push_back(per);
-                a.upload   += tm_small.upload   - ab_snap.upload;
-                a.prefetch += tm_small.prefetch - ab_snap.prefetch;
-                a.between  += tm_small.between  - ab_snap.between;
-                a.sum      += (tm_small.scan + tm_small.sync + tm_small.plan + tm_small.prefetch + tm_small.upload + tm_small.evict + tm_small.between)
-                            - (ab_snap.scan + ab_snap.sync + ab_snap.plan + ab_snap.prefetch + ab_snap.upload + ab_snap.evict + ab_snap.between);
-                a.faults   += tm_small.faults - ab_snap.faults;
-                const size_t b = (size_t) ((ab_prev_tok - 1)/ab_block);
-                if (blocks.size() <= b) {
-                    blocks.resize(b + 1, { 0.0, 0 });
+        const bool measure = timing && (ab_block > 0 || toklog != nullptr);
+        if (measure) {
+            if (n_tok == 1 && ab_prev_gen) {
+                const double per    = std::chrono::duration<double>(t - ab_prev_start).count();
+                const double phases = (tm_small.scan + tm_small.sync + tm_small.plan + tm_small.prefetch + tm_small.upload + tm_small.evict + tm_small.between)
+                                    - (ab_snap.scan + ab_snap.sync + ab_snap.plan + ab_snap.prefetch + ab_snap.upload + ab_snap.evict + ab_snap.between);
+                size_t qmax;
+                {
+                    std::lock_guard<std::mutex> lock(io_mutex);
+                    qmax = io_qmax;
                 }
-                blocks[b].first  += per;
-                blocks[b].second += 1;
-                tok_periods.push_back({ b, per });
-                if (per > 0.150 && n_slow_logged < 200) {
-                    n_slow_logged++;
-                    size_t qmax;
-                    {
-                        std::lock_guard<std::mutex> lock(io_mutex);
-                        qmax = io_qmax;
-                    }
-                    const double phases = (tm_small.scan + tm_small.sync + tm_small.plan + tm_small.prefetch + tm_small.upload + tm_small.evict + tm_small.between)
-                                        - (ab_snap.scan + ab_snap.sync + ab_snap.plan + ab_snap.prefetch + ab_snap.upload + ab_snap.evict + ab_snap.between);
-                    LLAMA_LOG_INFO("llama_moe_cache: slow token %lld (#%lld of its request, %s): %.1f ms = sync %.1f, prefetch %.1f, upload %.1f, "
-                        "evict %.1f, between %.1f (max %.1f at layer %d), rest %.1f; faults %zu, fills %zu, CPU misses %zu, io queue max %zu\n",
-                        (long long) ab_prev_tok, (long long) gen_run, ab_prev_arm ? "on" : "off", per*1000.0,
+                const size_t faults = tm_small.faults - ab_snap.faults;
+                if (toklog) {
+                    fprintf(toklog, "%lld,%lld,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%zu,%zu,%zu,%zu,%.3f,%d\n",
+                        (long long) ab_prev_req, (long long) ab_prev_pos, ab_prev_arm ? 1 : 0, per*1000.0,
                         (tm_small.sync - ab_snap.sync)*1000.0, (tm_small.prefetch - ab_snap.prefetch)*1000.0,
                         (tm_small.upload - ab_snap.upload)*1000.0, (tm_small.evict - ab_snap.evict)*1000.0,
-                        (tm_small.between - ab_snap.between)*1000.0, tok_max_between*1000.0, tok_max_between_il,
-                        (per - phases)*1000.0, tm_small.faults - ab_snap.faults, tok_fills_n, tok_cpu_n, qmax);
+                        (tm_small.between - ab_snap.between)*1000.0, (per - phases)*1000.0, faults, tok_fills_n, tok_cpu_n, qmax,
+                        tok_max_between*1000.0, tok_max_between_il);
+                }
+                if (ab_block > 0 && ab_prev_valid) {
+                    arm_stats & a = arms[ab_prev_arm ? 1 : 0];
+                    a.periods.push_back(per);
+                    a.upload   += tm_small.upload   - ab_snap.upload;
+                    a.prefetch += tm_small.prefetch - ab_snap.prefetch;
+                    a.between  += tm_small.between  - ab_snap.between;
+                    a.sum      += phases;
+                    a.faults   += faults;
+                    tok_periods.push_back({ ab_prev_req, (ab_prev_pos - 1)/ab_block, ab_prev_arm, per });
+                    if (per > 0.150 && n_slow_logged < 200) {
+                        n_slow_logged++;
+                        LLAMA_LOG_INFO("llama_moe_cache: slow token (request %lld, #%lld, %s): %.1f ms = sync %.1f, prefetch %.1f, upload %.1f, "
+                            "evict %.1f, between %.1f (max %.1f at layer %d), rest %.1f; faults %zu, fills %zu, CPU misses %zu, io queue max %zu\n",
+                            (long long) ab_prev_req, (long long) ab_prev_pos, ab_prev_arm ? "on" : "off", per*1000.0,
+                            (tm_small.sync - ab_snap.sync)*1000.0, (tm_small.prefetch - ab_snap.prefetch)*1000.0,
+                            (tm_small.upload - ab_snap.upload)*1000.0, (tm_small.evict - ab_snap.evict)*1000.0,
+                            (tm_small.between - ab_snap.between)*1000.0, tok_max_between*1000.0, tok_max_between_il,
+                            (per - phases)*1000.0, faults, tok_fills_n, tok_cpu_n, qmax);
+                    }
                 }
             }
             ab_snap       = tm_small;
@@ -526,14 +545,29 @@ struct llama_moe_cache::impl {
         if (n_tok == 1) {
             tok_gen++;
             gen_run++;
-            defer_on      = ab_block > 0 ? ab_arm_of((size_t) ((tok_gen - 1)/ab_block)) : defer_env;
-            worker_prio.store(defer_on, std::memory_order_relaxed);
-            ab_prev_valid = gen_run > 2; // skip the first two tokens of each request
+            if (ab_block > 0) {
+                // blocks from the start of the request, order on-off-off-on, flipped on odd requests
+                defer_on = ab_arm_of((size_t) ((gen_run - 1)/ab_block)) != (bool) (req_n & 1);
+            } else {
+                defer_on = defer_env;
+            }
+            defer_sel = defer_on && (ab_block == 0 || (ab_what & 1));
+            worker_prio.store(defer_on && ab_block > 0 && (ab_what & 2), std::memory_order_relaxed);
+            ab_prev_valid = gen_run > 2; // the A/B statistic skips the first two tokens of each request
             ab_prev_arm   = defer_on;
             ab_prev_tok   = tok_gen;
+            ab_prev_req   = req_n;
+            ab_prev_pos   = gen_run;
+            ab_prev_gen   = true;
         } else {
+            if (gen_run > 0) {
+                req_n++; // generation ended: the next prompt is a new request (a prompt arrives as a chunk and a 4-token tail)
+            }
             gen_run       = 0;
             ab_prev_valid = false;
+            ab_prev_gen   = false;
+            defer_sel     = false;
+            worker_prio.store(false, std::memory_order_relaxed);
         }
     }
 
@@ -1281,6 +1315,9 @@ struct llama_moe_cache::impl {
 
     ~impl() {
         worker_stop(); // drains the queue first, so no range is touched after the cache is gone
+        if (toklog) {
+            fclose(toklog);
+        }
         if (const char * path = getenv("LLAMA_MOE_CACHE_PROFILE_OUT"); path != nullptr && *path != '\0') {
             save_profile(path);
         }
@@ -1506,7 +1543,7 @@ struct llama_moe_cache::impl {
         std::vector<std::pair<uint8_t *, llama_memory_range>> stage_job;
         std::shared_ptr<std::atomic<bool>> stage_done;
         std::atomic<int> * stage_out = nullptr;
-        if (defer_on && n_tok == 1 && has_cpu && to_worker && !direct && !fills.empty() &&
+        if (defer_sel && n_tok == 1 && has_cpu && to_worker && !direct && !fills.empty() &&
                 g.id < (int) dstages.size() && dstages[g.id] && cpu.size() + fills.size() <= (size_t) n_zero) {
             defer_stage & ds = *dstages[g.id];
             const int h = (int) (tok_gen & 1);
@@ -1711,46 +1748,76 @@ struct llama_moe_cache::impl {
                     a ? "on " : "off", v.size(), sum*1000.0/n, v[v.size()/2]*1000.0, s.upload*1000.0/n, s.prefetch*1000.0/n,
                     s.between*1000.0/n, s.sum*1000.0/n, (double) s.faults/n);
             }
-            // paired difference of adjacent blocks (2k, 2k+1): the on block minus the off block (order on-off-off-on)
-            // raw, and winsorised: every token period capped at 2x the pooled median (i17 judging rule)
+            // i16.1: paired difference of the in-request block pairs (2k, 2k+1), which always have opposite arms, raw and
+            // winsorised (each period capped at 2x the pooled median); and the per-position readout (mean on - off per
+            // in-request block, averaged over the positions that have both arms)
             std::vector<double> all;
-            for (const auto & tp : tok_periods) { all.push_back(tp.second); }
+            for (const auto & tp : tok_periods) { all.push_back(tp.period); }
             std::sort(all.begin(), all.end());
             const double cap = all.empty() ? 0.0 : 2.0*all[all.size()/2];
             for (int w = 0; w < 2; ++w) {
-                std::vector<std::pair<double, int>> bl(blocks.size(), { 0.0, 0 });
+                std::map<std::pair<int64_t, int64_t>, std::pair<double, int>> bl; // (request, block) -> sum, n
+                std::map<int64_t, std::array<std::pair<double, int>, 2>> pos;      // block position -> per arm sum, n
                 double off_sum = 0;
                 size_t off_n = 0;
+                std::map<std::pair<int64_t, int64_t>, bool> arm_of_block;
                 for (const auto & tp : tok_periods) {
-                    const double v = w ? std::min(tp.second, cap) : tp.second;
-                    bl[tp.first].first  += v;
-                    bl[tp.first].second += 1;
-                    if (!ab_arm_of(tp.first)) {
+                    const double v = w ? std::min(tp.period, cap) : tp.period;
+                    auto & e = bl[{ tp.req, tp.pos_block }];
+                    e.first += v;
+                    e.second++;
+                    arm_of_block[{ tp.req, tp.pos_block }] = tp.arm;
+                    auto & q = pos[tp.pos_block][tp.arm ? 1 : 0];
+                    q.first += v;
+                    q.second++;
+                    if (!tp.arm) {
                         off_sum += v;
                         off_n++;
                     }
                 }
                 std::vector<double> d;
-                for (size_t b = 0; b + 1 < bl.size(); b += 2) {
-                    if (bl[b].second > 0 && bl[b + 1].second > 0) {
-                        const size_t on = ab_arm_of(b) ? b : b + 1, off = on == b ? b + 1 : b;
-                        d.push_back(bl[on].first/bl[on].second - bl[off].first/bl[off].second);
+                for (const auto & kv : bl) {
+                    if (kv.first.second % 2 != 0) {
+                        continue;
                     }
+                    const auto it2 = bl.find({ kv.first.first, kv.first.second + 1 });
+                    if (it2 == bl.end()) {
+                        continue;
+                    }
+                    const double m0 = kv.second.first/kv.second.second, m1 = it2->second.first/it2->second.second;
+                    d.push_back(arm_of_block[kv.first] ? m0 - m1 : m1 - m0);
                 }
-                if (d.size() < 2) {
-                    continue;
-                }
-                double m = 0;
-                for (double x : d) { m += x; }
-                m /= d.size();
-                double var = 0;
-                for (double x : d) { var += (x - m)*(x - m); }
-                var /= (d.size() - 1);
-                const double se = std::sqrt(var/d.size());
                 const double off_mean = off_n ? off_sum/off_n : 0.0;
-                LLAMA_LOG_INFO("llama_moe_cache: A/B paired %s (on - off): %zu block pairs, mean %+.2f ms, SE %.2f ms (%.1f SE), %+.1f%% of the off period%s\n",
-                    w ? "winsorised" : "raw", d.size(), m*1000.0, se*1000.0, se > 0 ? m/se : 0.0, off_mean > 0 ? 100.0*m/off_mean : 0.0,
-                    w ? (cap > 0 ? " (cap 2x pooled median)" : "") : "");
+                if (d.size() >= 2) {
+                    double m = 0;
+                    for (double x : d) { m += x; }
+                    m /= d.size();
+                    double var = 0;
+                    for (double x : d) { var += (x - m)*(x - m); }
+                    var /= (d.size() - 1);
+                    const double se = std::sqrt(var/d.size());
+                    LLAMA_LOG_INFO("llama_moe_cache: A/B paired %s (on - off): %zu in-request block pairs, mean %+.2f ms, SE %.2f ms (%.1f SE), %+.1f%% of the off period%s\n",
+                        w ? "winsorised" : "raw", d.size(), m*1000.0, se*1000.0, se > 0 ? m/se : 0.0, off_mean > 0 ? 100.0*m/off_mean : 0.0,
+                        w ? " (cap 2x pooled median)" : "");
+                }
+                double pd = 0;
+                int np = 0;
+                std::string per_pos;
+                for (const auto & kv : pos) {
+                    if (kv.second[0].second == 0 || kv.second[1].second == 0) {
+                        continue;
+                    }
+                    const double diff = kv.second[1].first/kv.second[1].second - kv.second[0].first/kv.second[0].second;
+                    pd += diff;
+                    np++;
+                    char buf[64];
+                    snprintf(buf, sizeof(buf), " b%lld:%+.1f(%d/%d)", (long long) kv.first, diff*1000.0, kv.second[1].second, kv.second[0].second);
+                    per_pos += buf;
+                }
+                if (np > 0) {
+                    LLAMA_LOG_INFO("llama_moe_cache: A/B by position %s (on - off): mean over %d positions %+.2f ms;%s\n",
+                        w ? "winsorised" : "raw", np, pd/np*1000.0, per_pos.c_str());
+                }
             }
         }
         log_tm("ubatch  > 8", tm_large);

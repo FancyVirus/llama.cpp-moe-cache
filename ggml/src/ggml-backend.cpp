@@ -2107,8 +2107,21 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+// llama-fn i16.1: GGML_SCHED_TIMERS=1 also laps the parts of copy_input per split backend, for the current compute:
+// [0] drain before overwriting (event wait or full synchronize), [1] copy callback (MoE cache), [2] fallback syncs, [3] blocking copy
+static int64_t g_ci_cur[GGML_SCHED_MAX_BACKENDS][4];
+static bool    g_ci_on = false;
+
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
+    int64_t ci_t = g_ci_on ? ggml_time_us() : 0;
+    auto ci_lap = [&](int k) {
+        if (g_ci_on) {
+            const int64_t now = ggml_time_us();
+            g_ci_cur[split_backend_id][k] += now - ci_t;
+            ci_t = now;
+        }
+    };
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
@@ -2140,11 +2153,14 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     } else {
         ggml_backend_synchronize(split_backend);
     }
+    ci_lap(0);
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+        ci_lap(1);
         return;
     }
+    ci_lap(1);
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
@@ -2155,7 +2171,9 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         } else {
             ggml_backend_synchronize(split_backend);
         }
+        ci_lap(2);
         ggml_backend_tensor_copy(input, input_cpy);
+        ci_lap(3);
     }
 }
 
@@ -2229,6 +2247,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 struct ggml_sched_timers {
     int64_t wait[2] = {0, 0}, pref[2] = {0, 0}, wcopy[2] = {0, 0}, comp[2] = {0, 0}, total = 0; // us
     int64_t n = 0, n_splits[2] = {0, 0};
+    int64_t ci[GGML_SCHED_MAX_BACKENDS][4] = {};
 };
 static ggml_sched_timers g_sched_timers[2];
 
@@ -2255,6 +2274,14 @@ static void ggml_sched_timers_log(void) {
             (double) t.n_splits[0]/t.n, t.wait[0]*k, t.pref[0]*k, t.wcopy[0]*k, t.comp[0]*k,
             (double) t.n_splits[1]/t.n, t.wait[1]*k, t.pref[1]*k, t.wcopy[1]*k, t.comp[1]*k,
             (t.total - t.wait[0] - t.pref[0] - t.wcopy[0] - t.comp[0] - t.wait[1] - t.pref[1] - t.wcopy[1] - t.comp[1])*k);
+        for (int d = 0; d < GGML_SCHED_MAX_BACKENDS; d++) {
+            const int64_t * c = t.ci[d];
+            if (c[0] + c[1] + c[2] + c[3] == 0) {
+                continue;
+            }
+            GGML_LOG_INFO("ggml_sched timers %s: backend %d copy_input per compute: drain %.2f, callback %.2f, fallback sync %.2f, blocking copy %.2f ms\n",
+                names[b], d, c[0]*k, c[1]*k, c[2]*k, c[3]*k);
+        }
         g_sched_timers[b] = ggml_sched_timers();
     }
 }
@@ -2267,6 +2294,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     const bool timing = ggml_sched_timing();
     ggml_sched_timers cur;
+    g_ci_on = timing;
+    if (timing) {
+        memset(g_ci_cur, 0, sizeof(g_ci_cur));
+    }
     const int64_t t_start = timing ? ggml_time_us() : 0;
     int64_t t_mark = t_start;
     auto lap = [&](int64_t & acc) {
@@ -2375,13 +2406,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
         g.total += cur.total;
         g.n++;
+        for (int d = 0; d < GGML_SCHED_MAX_BACKENDS; d++) {
+            for (int k = 0; k < 4; k++) {
+                g.ci[d][k] += g_ci_cur[d][k];
+            }
+        }
         // i17: generation-sized computes that ran slow (150-400 ms), at most 200 lines
         static int n_slow = 0;
         if (cur.total >= 150000 && cur.total < 400000 && n_slow < 200) {
             n_slow++;
-            GGML_LOG_INFO("ggml_sched slow compute: %.1f ms; CPU wait %.1f, wcopy %.1f, comp %.1f; GPU wait %.1f, pref %.1f, wcopy %.1f, launch %.1f\n",
+            char per_dev[256] = "";
+            for (int d = 0; d < sched->n_backends && d < GGML_SCHED_MAX_BACKENDS; d++) {
+                const int64_t * c = g_ci_cur[d];
+                if (c[0] + c[1] + c[2] + c[3] == 0) {
+                    continue;
+                }
+                const size_t len = strlen(per_dev);
+                snprintf(per_dev + len, sizeof(per_dev) - len, " | b%d drain %.1f cb %.1f fsync %.1f copy %.1f", d, c[0]*1e-3, c[1]*1e-3, c[2]*1e-3, c[3]*1e-3);
+            }
+            GGML_LOG_INFO("ggml_sched slow compute: %.1f ms; CPU wait %.1f, wcopy %.1f, comp %.1f; GPU wait %.1f, pref %.1f, wcopy %.1f, launch %.1f%s\n",
                 cur.total*1e-3, cur.wait[0]*1e-3, cur.wcopy[0]*1e-3, cur.comp[0]*1e-3,
-                cur.wait[1]*1e-3, cur.pref[1]*1e-3, cur.wcopy[1]*1e-3, cur.comp[1]*1e-3);
+                cur.wait[1]*1e-3, cur.pref[1]*1e-3, cur.wcopy[1]*1e-3, cur.comp[1]*1e-3, per_dev);
         }
     }
 
