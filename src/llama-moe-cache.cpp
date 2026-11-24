@@ -486,7 +486,14 @@ struct llama_moe_cache::impl {
     int64_t req_n = 0;                 // requests seen (a non-generation ubatch after generation starts a new one)
     int64_t ab_prev_req = 0, ab_prev_pos = 0;
     bool    ab_prev_gen = false;       // the previous ubatch was a one-token ubatch (its period can be measured)
-    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 2047 ? 1 : w; }();
+    const int ab_what = [] { const char * v = getenv("LLAMA_MOE_CACHE_AB_WHAT"); const int w = v ? atoi(v) : 1; return w < 1 || w > 4095 ? 1 : w; }();
+    // i25: LLAMA_MOE_CACHE_WS_FLOOR_MIB=F - at each request start the process gets a hard working-set maximum of
+    // working set + available - F, so about F MiB of RAM stays available (excess pages go to standby, still cached).
+    // A/B bit 2048, per request like i24 (the cap is process-wide); the off arm removes the cap.
+    const int64_t ws_floor_mib = [] { const char * v = getenv("LLAMA_MOE_CACHE_WS_FLOOR_MIB"); return v ? std::max(0LL, atoll(v)) : 0LL; }();
+    size_t ws_cap_set = 0, ws_cap_fail = 0; double ws_cap_ms = 0, ws_avail_sum[2] = {0, 0}; size_t ws_avail_n[2] = {0, 0};
+    int    req_arm_floor = 0; // arm of the current request for the floor
+    int64_t ws_floor_req = -1;
     // i24: LLAMA_MOE_CACHE_PROMPT_ASYNC=1 - prompt ubatches (n_tok > 8) send their CPU-miss prefetch and their evicts to the
     // I/O worker like one-token ubatches do, instead of blocking the caller. A/B bit 1024: the arm is per request (on, off,
     // off, on by request number, inverted by AB_FLIP). Wall time of each large ubatch is summed per arm.
@@ -619,6 +626,10 @@ struct llama_moe_cache::impl {
         tok_max_between_il = -1;
         if (stall_log && n_tok == 1) {
             llama_mem_state(stall_avail0, stall_cache0, stall_ws0);
+            if (ws_floor_mib > 0) {
+                ws_avail_sum[req_arm_floor] += stall_avail0;
+                ws_avail_n[req_arm_floor]++;
+            }
         }
         {
             std::lock_guard<std::mutex> lock(io_mutex);
@@ -669,6 +680,24 @@ struct llama_moe_cache::impl {
                 const bool ab = ab_block > 0 && (ab_what & 1024);
                 const bool arm = ab ? ab_arm_of((size_t) req_n) != (bool) ab_flip : prompt_async_env;
                 prompt_async_on = arm;
+                if (ws_floor_mib > 0 && ws_floor_req != req_n) {
+                    ws_floor_req = req_n;
+                    const bool fab = ab_block > 0 && (ab_what & 2048);
+                    const bool farm = fab ? ab_arm_of((size_t) req_n) != (bool) ab_flip : true;
+                    req_arm_floor = farm ? 1 : 0;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    bool ok;
+                    if (farm) {
+                        double av, ca, ws;
+                        llama_mem_state(av, ca, ws);
+                        const double cap_gib = ws + av - ws_floor_mib/1024.0;
+                        ok = cap_gib > 4.0 && llama_ws_hard_max((size_t) (cap_gib*1073741824.0));
+                    } else {
+                        ok = llama_ws_hard_max(0);
+                    }
+                    (ok ? ws_cap_set : ws_cap_fail)++;
+                    ws_cap_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()*1000.0;
+                }
                 lg_prev = true; lg_prev_arm = arm ? 1 : 0; lg_prev_start = t;
             }
             ab_prev_valid = false;
@@ -2164,6 +2193,8 @@ struct llama_moe_cache::impl {
                     ntok ? pf_pushed_bytes[a]/1048576.0/ntok : 0.0, ntok ? pf_skipped_bytes[a]/1048576.0/ntok : 0.0, pf_cold_n);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s shexp-early graphs %zu (arm predicted ok %zu, wrong %zu)\n",
                     a ? "on " : "off", shexp_graphs[a], shexp_pred_ok, shexp_pred_bad);
+                LLAMA_LOG_INFO("llama_moe_cache: A/B %s ws-floor: mean avail at token start %.2f GiB (%zu tokens); cap set %zu, failed %zu, %.1f ms total\n",
+                    a ? "on " : "off", ws_avail_n[a] ? ws_avail_sum[a]/ws_avail_n[a] : 0.0, ws_avail_n[a], ws_cap_set, ws_cap_fail, ws_cap_ms);
                 LLAMA_LOG_INFO("llama_moe_cache: A/B %s prompt ubatches: %zu, mean wall %.1f ms (PROMPT_ASYNC arm)\n",
                     a ? "on " : "off", lg_n[a], lg_n[a] ? lg_sum[a]*1000.0/lg_n[a] : 0.0);
                 if (a == 1 && !lg_recs.empty()) {

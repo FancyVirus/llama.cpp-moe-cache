@@ -114,6 +114,10 @@ double llama_process_kernel_ms();
 // i23.1: system available memory, system file cache and this process's working set, in GiB (Windows only, 0 elsewhere)
 void llama_mem_state(double & avail_gib, double & cache_gib, double & ws_gib);
 
+// i25: hard working-set maximum for this process (pages over it go to standby); max_bytes 0 removes the hard maximum.
+// Returns false on error (Windows only; false elsewhere).
+bool llama_ws_hard_max(size_t max_bytes);
+
 // Unbuffered direct reads of byte ranges of mapped model files, bypassing the page cache (Windows only).
 // src is an address inside a llama_mmap view; buf must be 4096-aligned with room for llama_direct_span(size) bytes.
 // On success data points at the bytes of src inside buf.

@@ -1313,6 +1313,23 @@ void llama_mem_state(double & avail_gib, double & cache_gib, double & ws_gib) {
 #endif
 }
 
+bool llama_ws_hard_max(size_t max_bytes) {
+#if defined(_WIN32)
+    SIZE_T mn = 0, mx = 0;
+    DWORD  fl = 0;
+    if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mn, &mx, &fl)) {
+        return false;
+    }
+    if (max_bytes == 0) {
+        return SetProcessWorkingSetSizeEx(GetCurrentProcess(), mn, std::max(mx, mn), QUOTA_LIMITS_HARDWS_MAX_DISABLE) != 0;
+    }
+    return SetProcessWorkingSetSizeEx(GetCurrentProcess(), std::min(mn, (SIZE_T) max_bytes/2), max_bytes, QUOTA_LIMITS_HARDWS_MAX_ENABLE) != 0;
+#else
+    GGML_UNUSED(max_bytes);
+    return false;
+#endif
+}
+
 size_t llama_page_fault_count() {
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS pmc;
