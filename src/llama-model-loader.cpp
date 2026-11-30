@@ -1532,6 +1532,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
     }
 
+    // Online Q6_K/Q8_0 -> Q5_K/Q4_K down-quantization of LM head (LLAMA_LM_HEAD_QUANT=q4_k|q5_k, model-agnostic)
+    static const ggml_type lm_head_quant = [] {
+        const char * v = getenv("LLAMA_LM_HEAD_QUANT");
+        if (v && (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0)) { return GGML_TYPE_Q4_K; }
+        if (v && (strcmp(v, "q5_k") == 0 || strcmp(v, "Q5_K") == 0)) { return GGML_TYPE_Q5_K; }
+        return GGML_TYPE_COUNT;
+    }();
+    if (lm_head_quant != GGML_TYPE_COUNT && tn.tensor == LLM_TENSOR_OUTPUT && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+            (t_meta.type == GGML_TYPE_Q6_K || t_meta.type == GGML_TYPE_Q8_0) &&
+            (t_meta.ne[0] % ggml_blck_size(lm_head_quant) == 0)) {
+        t_meta.type  = lm_head_quant;
+        t_meta.nb[0] = ggml_type_size(lm_head_quant);
+        t_meta.nb[1] = ggml_row_size(lm_head_quant, t_meta.ne[0]);
+        t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
+        t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
+    }
+
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
         return nullptr;
@@ -1894,24 +1911,34 @@ bool llama_model_loader::load_all_data(
         size_t n_size = ggml_nbytes(cur);
 
         const size_t src_nbytes = ggml_nbytes(weight->tensor);
-        if (cur->type == GGML_TYPE_Q8_0 && weight->tensor->type == GGML_TYPE_F32) {
-            std::vector<float> f32_tmp;
-            const float * src_f32 = nullptr;
+        if (cur->type != weight->tensor->type) {
+            std::vector<uint8_t> raw_tmp;
+            const void * src_raw = nullptr;
             if (use_mmap || lazy.has(cur)) {
-                src_f32 = (const float *) ((const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs);
+                src_raw = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
             } else {
-                f32_tmp.resize(src_nbytes / sizeof(float));
+                raw_tmp.resize(src_nbytes);
                 const auto & file = files.at(weight->idx);
                 file->seek(weight->offs, SEEK_SET);
-                file->read_raw(f32_tmp.data(), src_nbytes);
+                file->read_raw(raw_tmp.data(), src_nbytes);
+                src_raw = raw_tmp.data();
+            }
+            std::vector<float> f32_tmp;
+            const float * src_f32 = nullptr;
+            if (weight->tensor->type == GGML_TYPE_F32) {
+                src_f32 = (const float *) src_raw;
+            } else {
+                const int64_t nelem = ggml_nelements(cur);
+                f32_tmp.resize(nelem);
+                ggml_get_type_traits(weight->tensor->type)->to_float(src_raw, f32_tmp.data(), nelem);
                 src_f32 = f32_tmp.data();
             }
-            std::vector<uint8_t> q8_tmp(n_size);
-            ggml_quantize_chunk(GGML_TYPE_Q8_0, src_f32, q8_tmp.data(), 0, ggml_nrows(cur), cur->ne[0], nullptr);
-            if (check_tensors && !ggml_validate_row_data(cur->type, q8_tmp.data(), n_size)) {
+            std::vector<uint8_t> q_tmp(n_size);
+            ggml_quantize_chunk(cur->type, src_f32, q_tmp.data(), 0, ggml_nrows(cur), cur->ne[0], nullptr);
+            if (check_tensors && !ggml_validate_row_data(cur->type, q_tmp.data(), n_size)) {
                 throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
             }
-            ggml_backend_tensor_set(cur, q8_tmp.data(), 0, n_size);
+            ggml_backend_tensor_set(cur, q_tmp.data(), 0, n_size);
             size_done += src_nbytes;
             continue;
         }
