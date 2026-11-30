@@ -533,7 +533,14 @@ struct llama_moe_cache::impl {
     // i18.5 (LOSSY): LLAMA_MOE_CACHE_SKIP_RANK=R - a CPU-miss expert whose best rank among the ubatch's tokens is R or
     // worse (0 = highest router weight) is dropped: it reads a zero slot on the device and is not computed on the CPU,
     // so it contributes nothing and costs no read. Cached experts and deferred uploads are never dropped. A/B bit 32.
-    const int skip_rank = [] { const char * v = getenv("LLAMA_MOE_CACHE_SKIP_RANK"); return v ? std::max(0, atoi(v)) : 0; }();
+    // i29a / i30 Gate 0: LLAMA_MOE_CACHE_SKIP_RANK=all drops all CPU misses (skip_rank = 0, VRAM-only); 0 stays off.
+    const int skip_rank = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SKIP_RANK");
+        if (!v || !*v) { return -1; }
+        if (strcmp(v, "all") == 0) { return 0; }
+        const int r = atoi(v);
+        return r > 0 ? r : -1;
+    }();
     bool skip_on = false;
     std::vector<int8_t>  min_rank;   // [n_expert] best rank of the expert in the current ubatch, 127 if not selected
     std::vector<uint8_t> skip_mark;  // [n_expert] 1 if the expert is dropped in the current layer
@@ -586,7 +593,7 @@ struct llama_moe_cache::impl {
     // a new ubatch starts: A/B accounting and the CSV line of the token that just ended, then the arm of this one
     void on_new_ubatch(int64_t n_tok, std::chrono::steady_clock::time_point t) {
         on_new_ubatch_inner(n_tok, t);
-        skip_on = skip_rank > 0 && ((ab_block > 0 && (ab_what & 32)) ? (n_tok == 1 && defer_on) : true);
+        skip_on = skip_rank >= 0 && ((ab_block > 0 && (ab_what & 32)) ? (n_tok <= 8 && defer_on) : true);
     }
 
     void on_new_ubatch_inner(int64_t n_tok, std::chrono::steady_clock::time_point t) {
@@ -657,7 +664,38 @@ struct llama_moe_cache::impl {
             lg_recs.push_back({ req_n, { lg_prev_arm, d } });
             lg_prev = false;
         }
-        if (n_tok == 1) {
+        if (n_tok > 8 && gen_run > 0) {
+            req_n++; // generation ended: the next prompt is a new request
+            tok_gen += pf_cold_n + 1; // i18.2: the prompt's reads churn RAM, so no stamp counts as recent across requests
+            gen_run = 0;
+        }
+        // i25.3: the floor is refreshed at every request start, also when the whole prompt is <= 8 tokens
+        if (ws_floor_mib > 0 && ws_floor_req != req_n) {
+            ws_floor_req = req_n;
+            const bool fab = ab_block > 0 && (ab_what & 2048);
+            const bool farm = fab ? ab_arm_of((size_t) req_n) != (bool) ab_flip : true;
+            req_arm_floor = farm ? 1 : 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            bool ok;
+            if (farm) {
+                double av, ca, ws;
+                llama_mem_state(av, ca, ws);
+                const double cap_gib = ws + av - ws_floor_mib/1024.0;
+                ok = cap_gib > 4.0 && llama_ws_hard_max((size_t) (cap_gib*1073741824.0));
+                if (timing) {
+                    double pws, pb;
+                    llama_mem_private(pws, pb);
+                    LLAMA_LOG_INFO("llama_moe_cache: request %lld mem: working set %.2f GiB (private %.2f, mapped %.2f), "
+                        "private bytes %.2f GiB, avail %.2f GiB, sys cache %.2f GiB -> cap %.2f GiB\n",
+                        (long long) req_n, ws, pws, ws - pws, pb, av, ca, cap_gib);
+                }
+            } else {
+                ok = llama_ws_hard_max(0);
+            }
+            (ok ? ws_cap_set : ws_cap_fail)++;
+            ws_cap_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()*1000.0;
+        }
+        if (n_tok <= 8) {
             tok_gen++;
             gen_run++;
             if (ab_block > 0) {
@@ -687,54 +725,22 @@ struct llama_moe_cache::impl {
                 (shexp_pred == (int) defer_on ? shexp_pred_ok : shexp_pred_bad)++;
                 shexp_pred = -1;
             }
-            ab_prev_valid = gen_run > 2; // the A/B statistic skips the first two tokens of each request
+            ab_prev_valid = n_tok == 1 && gen_run > 2; // the A/B statistic skips the first two tokens of each request
             ab_prev_arm   = defer_on;
             ab_prev_tok   = tok_gen;
             ab_prev_req   = req_n;
             ab_prev_pos   = gen_run;
-            ab_prev_gen   = true;
+            ab_prev_gen   = n_tok == 1;
         } else {
-            if (gen_run > 0) {
-                req_n++; // generation ended: the next prompt is a new request (a prompt arrives as a chunk and a 4-token tail)
-                tok_gen += pf_cold_n + 1; // i18.2: the prompt's reads churn RAM, so no stamp counts as recent across requests
-            }
-            gen_run       = 0;
-            // i25.3: the floor is refreshed at every request start, also when the whole prompt is <= 8 tokens
-            if (ws_floor_mib > 0 && ws_floor_req != req_n) {
-                ws_floor_req = req_n;
-                const bool fab = ab_block > 0 && (ab_what & 2048);
-                const bool farm = fab ? ab_arm_of((size_t) req_n) != (bool) ab_flip : true;
-                req_arm_floor = farm ? 1 : 0;
-                const auto t0 = std::chrono::steady_clock::now();
-                bool ok;
-                if (farm) {
-                    double av, ca, ws;
-                    llama_mem_state(av, ca, ws);
-                    const double cap_gib = ws + av - ws_floor_mib/1024.0;
-                    ok = cap_gib > 4.0 && llama_ws_hard_max((size_t) (cap_gib*1073741824.0));
-                    if (timing) {
-                        double pws, pb;
-                        llama_mem_private(pws, pb);
-                        LLAMA_LOG_INFO("llama_moe_cache: request %lld mem: working set %.2f GiB (private %.2f, mapped %.2f), "
-                            "private bytes %.2f GiB, avail %.2f GiB, sys cache %.2f GiB -> cap %.2f GiB\n",
-                            (long long) req_n, ws, pws, ws - pws, pb, av, ca, cap_gib);
-                    }
-                } else {
-                    ok = llama_ws_hard_max(0);
-                }
-                (ok ? ws_cap_set : ws_cap_fail)++;
-                ws_cap_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()*1000.0;
-            }
-            if (n_tok > 8) {
-                const bool ab = ab_block > 0 && (ab_what & 1024);
-                const bool arm = ab ? ab_arm_of((size_t) req_n) != (bool) ab_flip : prompt_async_env;
-                prompt_async_on = arm;
-                lg_prev = true; lg_prev_arm = arm ? 1 : 0; lg_prev_start = t;
-            }
+            const bool ab = ab_block > 0 && (ab_what & 1024);
+            const bool arm = ab ? ab_arm_of((size_t) req_n) != (bool) ab_flip : prompt_async_env;
+            prompt_async_on = arm;
+            lg_prev = true; lg_prev_arm = arm ? 1 : 0; lg_prev_start = t;
             ab_prev_valid = false;
             ab_prev_gen   = false;
             defer_sel     = false;
             early_on      = false;
+            pf_cold_on    = false;
             worker_prio.store(false, std::memory_order_relaxed);
             if (mmid_set_steal && ab_block > 0 && (ab_what & 128)) {
                 mmid_set_steal(0);
@@ -1881,8 +1887,8 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // i27: upload the other device's staged deferred fills now, while that device is idle
-        if (early_on && n_tok == 1) {
+        // i27 / i29a: upload the other device's staged deferred fills now, while that device is idle
+        if (early_on && n_tok <= 8) {
             for (size_t jl = 0; jl < pend.size(); ++jl) {
                 if (pend[jl].empty() || layers[jl].ig < 0) {
                     continue;
@@ -1951,50 +1957,84 @@ struct llama_moe_cache::impl {
         n_cpu_total     += cpu.size();
         auto skipped = [&](int32_t e) { return n_skip_layer > 0 && skip_mark[e] != 0; };
 
-        // i16: defer this token's fills: computed on the CPU now (a zero slot each), staged by the worker, uploaded next time
+        // i16 / i29a: defer this ubatch's fills (n_tok <= 8): computed on the CPU now using per-token zero slots, staged by
+        // the worker, uploaded next time; any fill that hits a zero-slot coloring conflict or staging cap stays synchronous
         std::vector<std::pair<uint8_t *, llama_memory_range>> stage_job;
         std::shared_ptr<std::atomic<bool>> stage_done;
         std::atomic<int> * stage_out = nullptr;
-        if (defer_sel && n_tok == 1 && has_cpu && to_worker && !direct && !fills.empty() &&
-                g.id < (int) dstages.size() && dstages[g.id] && cpu.size() + fills.size() <= (size_t) n_zero) {
+        if (defer_sel && n_tok <= 8 && has_cpu && to_worker && !direct && !fills.empty() &&
+                g.id < (int) dstages.size() && dstages[g.id]) {
             defer_stage & ds = *dstages[g.id];
             const int h = (int) (tok_gen & 1);
             if (ds.tok[h] != tok_gen) {
                 const auto ts = std::chrono::steady_clock::now();
                 while (ds.outstanding[h].load(std::memory_order_acquire) > 0) {
-                    std::this_thread::yield(); // a staging job of two tokens ago is still copying
+                    std::this_thread::yield(); // a staging job of two ubatches ago is still copying
                 }
                 defer_spin_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
                 ds.used[h] = 0;
                 ds.tok[h]  = tok_gen;
             }
-            size_t need = 0;
+            size_t one_need = 0;
             for (const ggml_tensor * w : l.experts) {
-                need += GGML_PAD(w->nb[2], 256)*fills.size();
+                one_need += GGML_PAD(w->nb[2], 256);
             }
-            if (ds.used[h] + need <= ds.cap) {
-                int32_t * slots = g.lru.slot_map[il];
-                stage_done = std::make_shared<std::atomic<bool>>(false);
-                stage_out  = &ds.outstanding[h];
-                for (const auto & f : fills) {
-                    pending p { f.expert, f.slot, g.lru.key_of[f.slot], {}, stage_done, h, ds.tok[h] };
-                    for (const ggml_tensor * w : l.experts) {
-                        const size_t sz = w->nb[2];
-                        uint8_t * dstp = ds.base + (size_t) h*ds.cap + ds.used[h];
-                        ds.used[h] += GGML_PAD(sz, 256);
-                        p.ptr.push_back(dstp);
-                        stage_job.push_back({ dstp, { (const uint8_t *) w->data + (size_t) f.expert*sz, sz } });
+            if (cpu.empty()) {
+                g.lru.token_zero.assign(n_tok, 0);
+            }
+            int32_t * slots = g.lru.slot_map[il];
+            decltype(fills) keep_fills;
+            bool full_hit = false;
+            for (const auto & f : fills) {
+                uint64_t used = 0;
+                for (int64_t it = 0; it < n_tok; ++it) {
+                    for (int32_t k = 0; k < n_used; ++k) {
+                        if (ids[it*n_used + k] == f.expert) {
+                            used |= g.lru.token_zero[it];
+                        }
                     }
-                    const int32_t z = (int32_t) cpu.size();
-                    slots[f.expert] = g.lru.n_slots + z;
-                    cpu.push_back({ f.expert, g.lru.n_slots + z });
-                    pend[il].push_back(std::move(p));
                 }
-                n_deferred += fills.size();
-                fills.clear();
-            } else {
+                int32_t z = 0;
+                while (z < n_zero && (used >> z & 1)) {
+                    z++;
+                }
+                if (z >= n_zero) {
+                    keep_fills.push_back(f);
+                    continue;
+                }
+                if (ds.used[h] + one_need > ds.cap) {
+                    full_hit = true;
+                    keep_fills.push_back(f);
+                    continue;
+                }
+                if (!stage_done) {
+                    stage_done = std::make_shared<std::atomic<bool>>(false);
+                    stage_out  = &ds.outstanding[h];
+                }
+                for (int64_t it = 0; it < n_tok; ++it) {
+                    for (int32_t k = 0; k < n_used; ++k) {
+                        if (ids[it*n_used + k] == f.expert) {
+                            g.lru.token_zero[it] |= 1ull << z;
+                        }
+                    }
+                }
+                pending p { f.expert, f.slot, g.lru.key_of[f.slot], {}, stage_done, h, ds.tok[h] };
+                for (const ggml_tensor * w : l.experts) {
+                    const size_t sz = w->nb[2];
+                    uint8_t * dstp = ds.base + (size_t) h*ds.cap + ds.used[h];
+                    ds.used[h] += GGML_PAD(sz, 256);
+                    p.ptr.push_back(dstp);
+                    stage_job.push_back({ dstp, { (const uint8_t *) w->data + (size_t) f.expert*sz, sz } });
+                }
+                slots[f.expert] = g.lru.n_slots + z;
+                cpu.push_back({ f.expert, g.lru.n_slots + z });
+                pend[il].push_back(std::move(p));
+                n_deferred++;
+            }
+            if (full_hit) {
                 n_defer_full++;
             }
+            fills.swap(keep_fills);
         }
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
@@ -2028,11 +2068,11 @@ struct llama_moe_cache::impl {
                     if (skipped(f.expert)) {
                         continue; // dropped: nothing to read
                     }
-                    if (to_worker && n_tok == 1 && ab_prev_gen) {
+                    if (to_worker && n_tok <= 8 && !last_cpu_tok.empty()) {
                         const int64_t last = last_cpu_tok[il][f.expert];
                         const int a = defer_on ? 1 : 0;
                         if (pf_cold_on && last >= 0 && tok_gen - last <= pf_cold_n) {
-                            pf_skipped_bytes[a] += sz; // i18: touched by the CPU in the last N tokens, likely resident
+                            pf_skipped_bytes[a] += sz; // i18 / i29a: touched by the CPU in the last N ubatches, likely resident
                             continue;
                         }
                         pf_pushed_bytes[a] += sz;
@@ -2093,9 +2133,9 @@ struct llama_moe_cache::impl {
         if (!stage_job.empty()) {
             worker_push_stage(std::move(stage_job), stage_done, stage_out);
         }
-        // i18: stamps for the cold-only prefetch (both arms, so the arm only changes what is skipped); a filled expert's
+        // i18 / i29a: stamps for the cold-only prefetch (both arms, so the arm only changes what is skipped); a filled expert's
         // host pages get evicted after its upload, so it is cold again
-        if (!last_cpu_tok.empty() && n_tok == 1) {
+        if (!last_cpu_tok.empty() && n_tok <= 8) {
             for (const auto & f : cpu)   { if (!skipped(f.expert)) { last_cpu_tok[il][f.expert] = tok_gen; } }
             for (const auto & f : fills) { last_cpu_tok[il][f.expert] = -1; }
         }
