@@ -983,6 +983,245 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
     });
 }
 
+template <int block_size, bool do_vec>
+static __global__ void add_rms_norm_mul_f32(
+        const float * __restrict__ a,
+        const float * __restrict__ b,
+        const float * __restrict__ w,
+        float * __restrict__ res_dst,
+        float * __restrict__ norm_dst,
+        const int ncols,
+        const float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int64_t off = (int64_t) row * ncols;
+    const float * ar = a + off;
+    const float * br = b + off;
+    float * rr = res_dst + off;
+    float * nr = norm_dst + off;
+
+    extern __shared__ float s_sum[];
+    float tmp = 0.0f;
+
+    if constexpr (do_vec) {
+        const int ncols4 = ncols / 4;
+        const float4 * a4 = (const float4 *) ar;
+        const float4 * b4 = (const float4 *) br;
+        float4 * r4 = (float4 *) rr;
+        for (int i = tid; i < ncols4; i += block_size) {
+            const float4 av = a4[i];
+            const float4 bv = b4[i];
+            const float4 s  = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+            r4[i] = s;
+            tmp += s.x*s.x + s.y*s.y + s.z*s.z + s.w*s.w;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+        const float scale = rsqrtf(tmp / ncols + eps);
+        const float4 * w4 = (const float4 *) w;
+        float4 * n4 = (float4 *) nr;
+        for (int i = tid; i < ncols4; i += block_size) {
+            const float4 s  = r4[i];
+            const float4 wv = w4[i];
+            n4[i] = make_float4(scale * s.x * wv.x, scale * s.y * wv.y, scale * s.z * wv.z, scale * s.w * wv.w);
+        }
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            const float s = ar[col] + br[col];
+            rr[col] = s;
+            tmp += s * s;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+        const float scale = rsqrtf(tmp / ncols + eps);
+        for (int col = tid; col < ncols; col += block_size) {
+            nr[col] = scale * rr[col] * w[col];
+        }
+    }
+}
+
+void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
+                                         ggml_tensor *               add_node,
+                                         ggml_tensor *               norm_node,
+                                         ggml_tensor *               mul_node) {
+    const ggml_tensor * a = add_node->src[0];
+    const ggml_tensor * b = add_node->src[1];
+    const ggml_tensor * w = (mul_node->src[0] == norm_node) ? mul_node->src[1] : mul_node->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, norm_node->op_params, sizeof(float));
+
+    const int ncols = (int) add_node->ne[0];
+    const int nrows = (int) ggml_nrows(add_node);
+    cudaStream_t stream = ctx.stream();
+
+    const float * a_d = (const float *) a->data;
+    const float * b_d = (const float *) b->data;
+    const float * w_d = (const float *) w->data;
+    float * res_d     = (float *) add_node->data;
+    float * norm_d    = (float *) mul_node->data;
+
+    const bool do_vec = (ncols % 4 == 0);
+    if (ncols < 1024) {
+        constexpr int bs = 256;
+        const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
+        if (do_vec) {
+            add_rms_norm_mul_f32<bs, true><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, ncols, eps);
+        } else {
+            add_rms_norm_mul_f32<bs, false><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, ncols, eps);
+        }
+    } else {
+        constexpr int bs = 1024;
+        const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
+        if (do_vec) {
+            add_rms_norm_mul_f32<bs, true><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, ncols, eps);
+        } else {
+            add_rms_norm_mul_f32<bs, false><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, ncols, eps);
+        }
+    }
+}
+
+static __global__ void gdn_alpha_gate_f32(
+        const float * __restrict__ a,
+        const float * __restrict__ dt,
+        const float * __restrict__ alog,
+        float * __restrict__ dst,
+        const int ne0, const int ne1, const int ne2,
+        const int64_t s1, const int64_t s2, const int64_t s3,
+        const int n_heads, const int n_total) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_total) {
+        return;
+    }
+    const int i0 = idx % ne0;
+    const int t1 = idx / ne0;
+    const int i1 = t1 % ne1;
+    const int t2 = t1 / ne1;
+    const int i2 = t2 % ne2;
+    const int i3 = t2 / ne2;
+    const int h  = idx % n_heads;
+
+    const float x  = a[i0 + i1 * s1 + i2 * s2 + i3 * s3] + dt[h];
+    const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+    dst[idx] = sp * alog[h];
+}
+
+void ggml_cuda_op_gdn_alpha_gate_fused(ggml_backend_cuda_context & ctx,
+                                       const ggml_tensor *         a_src,
+                                       const ggml_tensor *         dt_src,
+                                       const ggml_tensor *         alog_src,
+                                       ggml_tensor *               dst) {
+    const int n_total = (int) ggml_nelements(dst);
+    const int n_heads = (int) dst->ne[0];
+    const int ne0 = (int) a_src->ne[0];
+    const int ne1 = (int) a_src->ne[1];
+    const int ne2 = (int) a_src->ne[2];
+    const int64_t s1 = a_src->nb[1] / sizeof(float);
+    const int64_t s2 = a_src->nb[2] / sizeof(float);
+    const int64_t s3 = a_src->nb[3] / sizeof(float);
+
+    constexpr int bs = 128;
+    const int nblocks = (n_total + bs - 1) / bs;
+    gdn_alpha_gate_f32<<<nblocks, bs, 0, ctx.stream()>>>(
+        (const float *) a_src->data,
+        (const float *) dt_src->data,
+        (const float *) alog_src->data,
+        (float *) dst->data,
+        ne0, ne1, ne2, s1, s2, s3, n_heads, n_total);
+}
+
+template <int block_size, bool do_vec>
+static __global__ void rms_norm_gated_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        const float * __restrict__ gate,
+        float * __restrict__ dst,
+        const int ncols,
+        const float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int64_t off = (int64_t) row * ncols;
+    const float * xr = x + off;
+    const float * gr = gate + off;
+    float * dr       = dst + off;
+
+    extern __shared__ float s_sum[];
+    float tmp = 0.0f;
+
+    if constexpr (do_vec) {
+        const int ncols4 = ncols / 4;
+        const float4 * x4 = (const float4 *) xr;
+        const float4 * w4 = (const float4 *) w;
+        const float4 * g4 = (const float4 *) gr;
+        float4 * d4       = (float4 *) dr;
+        for (int i = tid; i < ncols4; i += block_size) {
+            const float4 xv = x4[i];
+            tmp += xv.x*xv.x + xv.y*xv.y + xv.z*xv.z + xv.w*xv.w;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+        const float scale = rsqrtf(tmp / ncols + eps);
+        for (int i = tid; i < ncols4; i += block_size) {
+            const float4 xv = x4[i];
+            const float4 wv = w4[i];
+            const float4 gv = g4[i];
+            const float sx = gv.x / (1.0f + expf(-gv.x));
+            const float sy = gv.y / (1.0f + expf(-gv.y));
+            const float sz = gv.z / (1.0f + expf(-gv.z));
+            const float sw = gv.w / (1.0f + expf(-gv.w));
+            d4[i] = make_float4(scale * xv.x * wv.x * sx,
+                                scale * xv.y * wv.y * sy,
+                                scale * xv.z * wv.z * sz,
+                                scale * xv.w * wv.w * sw);
+        }
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            const float xv = xr[col];
+            tmp += xv * xv;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+        const float scale = rsqrtf(tmp / ncols + eps);
+        for (int col = tid; col < ncols; col += block_size) {
+            const float gv = gr[col];
+            dr[col] = scale * xr[col] * w[col] * (gv / (1.0f + expf(-gv)));
+        }
+    }
+}
+
+void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
+                                       ggml_tensor *               norm_node,
+                                       const ggml_tensor *         w_src,
+                                       const ggml_tensor *         gate_src,
+                                       ggml_tensor *               dst) {
+    const ggml_tensor * x = norm_node->src[0];
+    float eps = 0.0f;
+    memcpy(&eps, norm_node->op_params, sizeof(float));
+
+    const int ncols = (int) x->ne[0];
+    const int nrows = (int) ggml_nrows(x);
+    cudaStream_t stream = ctx.stream();
+
+    const bool do_vec = (ncols % 4 == 0);
+    if (ncols <= 256) {
+        constexpr int bs = 64;
+        const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
+        if (do_vec) {
+            rms_norm_gated_f32<bs, true><<<nrows, bs, shmem, stream>>>(
+                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, ncols, eps);
+        } else {
+            rms_norm_gated_f32<bs, false><<<nrows, bs, shmem, stream>>>(
+                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, ncols, eps);
+        }
+    } else {
+        constexpr int bs = 256;
+        const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
+        if (do_vec) {
+            rms_norm_gated_f32<bs, true><<<nrows, bs, shmem, stream>>>(
+                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, ncols, eps);
+        } else {
+            rms_norm_gated_f32<bs, false><<<nrows, bs, shmem, stream>>>(
+                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, ncols, eps);
+        }
+    }
+}
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients
     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass
