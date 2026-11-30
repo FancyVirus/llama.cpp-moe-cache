@@ -610,12 +610,16 @@ struct llama_moe_cache::impl {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_REFRESH");
         return v && *v ? std::max<int64_t>(0, (int64_t) atoi(v)) : 0;
     }();
+    const int64_t sg_refresh_edge_n = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_REFRESH_EDGE_N");
+        return v && *v ? std::max<int64_t>(0, (int64_t) atoi(v)) : 0;
+    }();
     const int64_t sg_refresh_first = [] {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_REFRESH_FIRST");
         return v && *v ? std::max<int64_t>(1, (int64_t) atoi(v)) : 4;
     }();
     int64_t sg_decode_step = 0;
-    bool    sg_refresh_active = false;
+    int32_t sg_refresh_mode = 0; // 0=normal SG, 1=edge-only refresh, 2=full refresh, 3=prompt-tail unmasked
     std::vector<uint8_t> sg_mask;
     bool is_supergraph_layer(int32_t il) const {
         if (il < 0 || il >= (int32_t) sg_mask.size()) { return false; }
@@ -2978,9 +2982,11 @@ ggml_tensor * llama_moe_cache::route_bias(int32_t il) const {
     if (il < 0 || il >= (int32_t) pimpl->layers.size()) {
         return nullptr;
     }
-    // During SG_REFRESH, route refreshed SG layers 100% unbiased so true domain experts are discovered and admitted
-    const bool refresh_il = pimpl->sg_refresh_active && pimpl->layers[il].slot_map_dev != nullptr &&
-        (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()));
+    // During SG_REFRESH or prompt-tail ubatches, route refreshed SG layers 100% unbiased so true domain experts are discovered and admitted
+    const bool refresh_il = pimpl->sg_refresh_mode != 0 && pimpl->layers[il].slot_map_dev != nullptr &&
+        (pimpl->sg_refresh_mode == 3 ||
+         (pimpl->sg_refresh_mode == 2 && (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()))) ||
+         (pimpl->sg_refresh_mode == 1 && sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size())));
     if (refresh_il) {
         return nullptr;
     }
@@ -2988,9 +2994,11 @@ ggml_tensor * llama_moe_cache::route_bias(int32_t il) const {
 }
 
 bool llama_moe_cache::is_supergraph(int32_t il) const {
-    const bool refresh_il = pimpl->sg_refresh_active && il >= 0 && il < (int32_t) pimpl->layers.size() &&
+    const bool refresh_il = pimpl->sg_refresh_mode != 0 && il >= 0 && il < (int32_t) pimpl->layers.size() &&
         pimpl->layers[il].slot_map_dev != nullptr &&
-        (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()));
+        (pimpl->sg_refresh_mode == 3 ||
+         (pimpl->sg_refresh_mode == 2 && (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()))) ||
+         (pimpl->sg_refresh_mode == 1 && sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size())));
     return !refresh_il && pimpl->is_supergraph_layer(il);
 }
 
@@ -2998,21 +3006,29 @@ int64_t llama_moe_cache::supergraph_max_tok() const {
     return pimpl->supergraph_max_tok;
 }
 
-bool llama_moe_cache::begin_decode_step(int64_t n_tokens) {
-    if (pimpl->sg_refresh_n <= 0 || (pimpl->supergraph_edge_lo == 0 && pimpl->supergraph_edge_hi == 0)) {
+bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
+    if (pimpl->supergraph_edge_lo == 0 && pimpl->supergraph_edge_hi == 0) {
         return false;
     }
-    const bool prev = pimpl->sg_refresh_active;
+    const int32_t prev = pimpl->sg_refresh_mode;
     if (n_tokens > pimpl->supergraph_max_tok) {
-        pimpl->sg_decode_step    = 0;
-        pimpl->sg_refresh_active = false;
+        pimpl->sg_decode_step  = 0;
+        pimpl->sg_refresh_mode = 0;
+    } else if (n_tokens > 1 && n_outputs < n_tokens) {
+        // Final prompt-tail ubatch (2..supergraph_max_tok): run unmasked and do not advance decode step
+        pimpl->sg_decode_step  = 0;
+        pimpl->sg_refresh_mode = 3;
     } else {
         pimpl->sg_decode_step += n_tokens;
         const int64_t step = pimpl->sg_decode_step;
-        pimpl->sg_refresh_active = (step == pimpl->sg_refresh_first) ||
-            (step > pimpl->sg_refresh_first && (step % pimpl->sg_refresh_n) < n_tokens);
+        const bool full_ref = pimpl->sg_refresh_n > 0 &&
+            (step == 1 || step == pimpl->sg_refresh_first ||
+             (step > pimpl->sg_refresh_first && (step % pimpl->sg_refresh_n) < n_tokens));
+        const bool edge_ref = pimpl->sg_refresh_edge_n > 0 &&
+            (step == 1 || (step % pimpl->sg_refresh_edge_n) < n_tokens);
+        pimpl->sg_refresh_mode = full_ref ? 2 : (edge_ref ? 1 : 0);
     }
-    return pimpl->sg_refresh_active != prev;
+    return pimpl->sg_refresh_mode != prev;
 }
 
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * pred_next_experts) const {
@@ -3040,9 +3056,11 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
 
-    const bool sg_refresh_layer = pimpl->sg_refresh_active && il >= 0 && il < (int32_t) pimpl->layers.size() &&
+    const bool sg_refresh_layer = pimpl->sg_refresh_mode != 0 && il >= 0 && il < (int32_t) pimpl->layers.size() &&
         pimpl->layers[il].slot_map_dev != nullptr &&
-        (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()));
+        (pimpl->sg_refresh_mode == 3 ||
+         (pimpl->sg_refresh_mode == 2 && (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()))) ||
+         (pimpl->sg_refresh_mode == 1 && sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size())));
     ggml_tensor * cpu_map  = (cpu_part && !sg_refresh_layer) ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {

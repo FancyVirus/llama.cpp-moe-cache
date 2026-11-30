@@ -66,7 +66,7 @@ public:
     bool is_supergraph(int32_t il) const;
     int64_t supergraph_max_tok() const;
     // Periodic decode working-set refresh: returns true if Super-Graph topology flipped (caller must rebuild graph)
-    bool begin_decode_step(int64_t n_tokens);
+    bool begin_decode_step(int64_t n_tokens, int64_t n_outputs);
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data

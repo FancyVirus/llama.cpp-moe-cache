@@ -507,7 +507,20 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     static const int   dyn_k_min    = [] { const char * v = getenv("LLAMA_MOE_TOPK_MIN");      return v && *v ? atoi(v) : 0; }();
     static const float dyn_tau_rel  = [] { const char * v = getenv("LLAMA_MOE_TOPK_TAU_REL");  return v && *v ? (float) atof(v) : 0.0f; }();
     static const float dyn_tau_mass = [] { const char * v = getenv("LLAMA_MOE_TOPK_TAU_MASS"); return v && *v ? (float) atof(v) : 0.0f; }();
-    const bool enable_dyn = (dyn_k_min > 0) && (dyn_tau_rel > 0.0f || dyn_tau_mass > 0.0f) && (n_rows <= 8);
+    static const int   dyn_layer_lo = [] { const char * v = getenv("LLAMA_MOE_TOPK_LAYERS");   return v && *v ? atoi(v) : -1; }();
+    static const int   dyn_layer_hi = [] {
+        const char * v = getenv("LLAMA_MOE_TOPK_LAYERS");
+        if (!v || !*v) { return -1; }
+        const char * c = strchr(v, ',');
+        return c ? atoi(c + 1) : atoi(v);
+    }();
+    bool layer_ok = true;
+    if (dyn_layer_lo >= 0) {
+        const char * dash = strrchr(logits->name, '-');
+        const int il = dash ? atoi(dash + 1) : -1;
+        layer_ok = (il >= dyn_layer_lo && il <= dyn_layer_hi);
+    }
+    const bool enable_dyn = layer_ok && (dyn_k_min > 0) && (dyn_tau_rel > 0.0f || dyn_tau_mass > 0.0f) && (n_rows <= 8);
 
     topk_moe_config config;
     config.use_sigmoid       = args.sigmoid;
