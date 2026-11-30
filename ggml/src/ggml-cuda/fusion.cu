@@ -2149,6 +2149,40 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // Broadcast scalar sigmoid-gate + optional add: UNARY(SIGMOID, [1, T]) -> MUL(x, sig) [-> ADD(moe_out, gated)]
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+        node->ne[0] == 1 && node->ne[2] == 1 && node->ne[3] == 1 && i + 1 < cgraph->n_nodes) {
+        const ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+        const ggml_op ops2[2] = { GGML_OP_UNARY, GGML_OP_MUL };
+        const bool can3 = (i + 2 < cgraph->n_nodes) && ggml_can_fuse(cgraph, i, ops3, 3);
+        const bool can2 = !can3 && ggml_can_fuse(cgraph, i, ops2, 2);
+        if (can3 || can2) {
+            const ggml_tensor * sig_node = cgraph->nodes[i];
+            ggml_tensor *       mul_node = cgraph->nodes[i + 1];
+            const ggml_tensor * s_src    = sig_node->src[0];
+            const ggml_tensor * x_src    = (mul_node->src[0] == sig_node) ? mul_node->src[1] :
+                                           (mul_node->src[1] == sig_node) ? mul_node->src[0] : nullptr;
+            if (x_src != nullptr && s_src->type == GGML_TYPE_F32 && x_src->type == GGML_TYPE_F32 &&
+                mul_node->type == GGML_TYPE_F32 && ggml_is_contiguous(s_src) && ggml_is_contiguous(x_src) &&
+                ggml_is_contiguous(mul_node) && s_src->ne[0] == 1 && s_src->ne[1] == x_src->ne[1] &&
+                x_src->ne[2] == 1 && x_src->ne[3] == 1) {
+                if (can3) {
+                    ggml_tensor * add_node = cgraph->nodes[i + 2];
+                    const ggml_tensor * add_src = (add_node->src[0] == mul_node) ? add_node->src[1] :
+                                                  (add_node->src[1] == mul_node) ? add_node->src[0] : nullptr;
+                    if (add_src != nullptr && add_src->type == GGML_TYPE_F32 && add_node->type == GGML_TYPE_F32 &&
+                        ggml_are_same_shape(x_src, add_src) && ggml_are_same_shape(x_src, add_node) &&
+                        ggml_is_contiguous(add_src) && ggml_is_contiguous(add_node)) {
+                        ggml_cuda_op_scalar_sigmoid_mul_add_fused(*cuda_ctx, x_src, s_src, add_src, add_node);
+                        return 2;
+                    }
+                }
+                ggml_cuda_op_scalar_sigmoid_mul_add_fused(*cuda_ctx, x_src, s_src, nullptr, mul_node);
+                return 1;
+            }
+        }
+    }
+
     // GDN alpha gate fusion: CONT(a) -> ADD(dt) -> UNARY(SOFTPLUS) -> MUL(a_log)
     if (node->op == GGML_OP_CONT && i + 3 < cgraph->n_nodes) {
         const ggml_op ops[4] = { GGML_OP_CONT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
@@ -2600,6 +2634,23 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // Keep inputs alive for broadcast scalar sigmoid-gate + optional add fusion.
+        if (cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i]->ne[0] == 1 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1 && i + 1 < cgraph->n_nodes) {
+            const ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+            const ggml_op ops2[2] = { GGML_OP_UNARY, GGML_OP_MUL };
+            if (i + 2 < cgraph->n_nodes && ggml_can_fuse(cgraph, i, ops3, 3)) {
+                add_alloc_deps(i, i + 2);
+                i += 2;
+                continue;
+            }
+            if (ggml_can_fuse(cgraph, i, ops2, 2)) {
+                add_alloc_deps(i, i + 1);
+                i += 1;
+                continue;
+            }
+        }
+
         // Keep inputs alive for GDN alpha gate and gated RMSNorm fusions.
         if (cgraph->nodes[i]->op == GGML_OP_CONT && i + 3 < cgraph->n_nodes) {
             const ggml_op ops[4] = { GGML_OP_CONT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };

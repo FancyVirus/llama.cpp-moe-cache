@@ -39,6 +39,13 @@ void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
                                        const ggml_tensor *         gate_src,
                                        ggml_tensor *               dst);
 
+// Broadcast scalar sigmoid-gate + optional add: dst = x * sigmoid(s[row]) [+ add_src].
+void ggml_cuda_op_scalar_sigmoid_mul_add_fused(ggml_backend_cuda_context & ctx,
+                                               const ggml_tensor *         x_src,
+                                               const ggml_tensor *         s_src,
+                                               const ggml_tensor *         add_src,
+                                               ggml_tensor *               dst);
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
