@@ -227,6 +227,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
     bool zeros_warned = false; // the substitution is reported once
 
     std::vector<common_sampler_ptr> smpls;
+    std::vector<llama_sampler *>    backend_chains;
 
     std::vector<common_params_sampling> smpls_cfg;
 
@@ -296,6 +297,30 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             throw std::runtime_error("the draft model number of sequences is incompatible with the speculative n_seq");
         }
+
+        // offload draft top-k sampling to GPU backend (avoids 600 KB D2H + CPU sort of 151k logits per draft token)
+        backend_chains.assign(n_seq, nullptr);
+        if (this->params.backend_sampling) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
+                    llama_sampler_free(chain);
+                    chain = nullptr;
+                }
+                backend_chains[seq_id] = chain;
+            }
+        }
+    }
+
+    ~common_speculative_impl_draft_simple() override {
+        auto * ctx_dft = this->params.ctx_dft;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
+            if (backend_chains[seq_id] == nullptr) { continue; }
+            if (ctx_dft) { llama_set_sampler(ctx_dft, seq_id, nullptr); }
+            llama_sampler_free(backend_chains[seq_id]);
+        }
+        backend_chains.clear();
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
