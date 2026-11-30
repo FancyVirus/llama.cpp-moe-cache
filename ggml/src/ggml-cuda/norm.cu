@@ -983,6 +983,29 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
     });
 }
 
+static __device__ __forceinline__ void store_q8_1_float4(block_q8_1 * __restrict__ q8_1_row, const int i, const float4 v) {
+    const int lane8 = i & 7;
+    const int ib    = i >> 3;
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 4, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1, 8));
+    const float d  = amax / 127.0f;
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q0 = __float2int_rn(v.x * id);
+    const int q1 = __float2int_rn(v.y * id);
+    const int q2 = __float2int_rn(v.z * id);
+    const int q3 = __float2int_rn(v.w * id);
+    ((int32_t *) q8_1_row[ib].qs)[lane8] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+    float sum = (float) (q0 + q1 + q2 + q3);
+    sum += __shfl_xor_sync(0xffffffff, sum, 4, 8);
+    sum += __shfl_xor_sync(0xffffffff, sum, 2, 8);
+    sum += __shfl_xor_sync(0xffffffff, sum, 1, 8);
+    if (lane8 == 0) {
+        q8_1_row[ib].ds = make_half2(__float2half(d), __float2half(d * sum));
+    }
+}
+
 template <int block_size, bool do_vec>
 static __global__ void add_rms_norm_mul_f32(
         const float * __restrict__ a,
@@ -990,6 +1013,7 @@ static __global__ void add_rms_norm_mul_f32(
         const float * __restrict__ w,
         float * __restrict__ res_dst,
         float * __restrict__ norm_dst,
+        block_q8_1 * __restrict__ q8_1_dst,
         const int ncols,
         const float eps) {
     const int row = blockIdx.x;
@@ -1019,10 +1043,15 @@ static __global__ void add_rms_norm_mul_f32(
         const float scale = rsqrtf(tmp / ncols + eps);
         const float4 * w4 = (const float4 *) w;
         float4 * n4 = (float4 *) nr;
+        block_q8_1 * q8_row = q8_1_dst ? (q8_1_dst + (int64_t) row * (ncols / QK8_1)) : nullptr;
         for (int i = tid; i < ncols4; i += block_size) {
             const float4 s  = r4[i];
             const float4 wv = w4[i];
-            n4[i] = make_float4(scale * s.x * wv.x, scale * s.y * wv.y, scale * s.z * wv.z, scale * s.w * wv.w);
+            const float4 nv = make_float4(scale * s.x * wv.x, scale * s.y * wv.y, scale * s.z * wv.z, scale * s.w * wv.w);
+            n4[i] = nv;
+            if (q8_row != nullptr) {
+                store_q8_1_float4(q8_row, i, nv);
+            }
         }
     } else {
         for (int col = tid; col < ncols; col += block_size) {
@@ -1060,22 +1089,47 @@ void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
     float * norm_d    = (float *) mul_node->data;
 
     const bool do_vec = (ncols % 4 == 0);
+    block_q8_1 * q8_1_d = nullptr;
+    const int64_t total_ne = (int64_t) ncols * nrows;
+    if (do_vec && (ncols % QK8_1 == 0) && (ncols % MATRIX_ROW_PADDING == 0) && nrows <= 8) {
+        const size_t q8_nbytes = (size_t) (total_ne / QK8_1) * sizeof(block_q8_1);
+        q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream);
+    }
+
     if (ncols < 1024) {
         constexpr int bs = 256;
         const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
         if (do_vec) {
-            add_rms_norm_mul_f32<bs, true><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, ncols, eps);
+            add_rms_norm_mul_f32<bs, true><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, q8_1_d, ncols, eps);
         } else {
-            add_rms_norm_mul_f32<bs, false><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, ncols, eps);
+            add_rms_norm_mul_f32<bs, false><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, nullptr, ncols, eps);
         }
     } else {
         constexpr int bs = 1024;
         const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
         if (do_vec) {
-            add_rms_norm_mul_f32<bs, true><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, ncols, eps);
+            add_rms_norm_mul_f32<bs, true><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, q8_1_d, ncols, eps);
         } else {
-            add_rms_norm_mul_f32<bs, false><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, ncols, eps);
+            add_rms_norm_mul_f32<bs, false><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, nullptr, ncols, eps);
         }
+    }
+
+    if (q8_1_d != nullptr) {
+        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no];
+        cache.src_data        = mul_node->data;
+        cache.src_nbytes      = ggml_nbytes(mul_node);
+        cache.src_type        = mul_node->type;
+        cache.ne10            = mul_node->ne[0];
+        cache.ne11            = mul_node->ne[1];
+        cache.ne12            = mul_node->ne[2];
+        cache.ne13            = mul_node->ne[3];
+        cache.s11             = mul_node->nb[1] / sizeof(float);
+        cache.s12             = mul_node->nb[2] / sizeof(float);
+        cache.s13             = mul_node->nb[3] / sizeof(float);
+        cache.ne10_padded     = ncols;
+        cache.flat_ne         = total_ne;
+        cache.valid           = true;
+        cache.populated_in_op = true;
     }
 }
 
@@ -1148,6 +1202,7 @@ static __global__ void rms_norm_gated_f32(
         const float * __restrict__ w,
         const float * __restrict__ gate,
         float * __restrict__ dst,
+        block_q8_1 * __restrict__ q8_1_dst,
         const int ncols,
         const float eps) {
     const int row = blockIdx.x;
@@ -1172,6 +1227,7 @@ static __global__ void rms_norm_gated_f32(
         }
         tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
         const float scale = rsqrtf(tmp / ncols + eps);
+        block_q8_1 * q8_row = q8_1_dst ? (q8_1_dst + (int64_t) row * (ncols / QK8_1)) : nullptr;
         for (int i = tid; i < ncols4; i += block_size) {
             const float4 xv = x4[i];
             const float4 wv = w4[i];
@@ -1180,10 +1236,14 @@ static __global__ void rms_norm_gated_f32(
             const float sy = gv.y / (1.0f + expf(-gv.y));
             const float sz = gv.z / (1.0f + expf(-gv.z));
             const float sw = gv.w / (1.0f + expf(-gv.w));
-            d4[i] = make_float4(scale * xv.x * wv.x * sx,
-                                scale * xv.y * wv.y * sy,
-                                scale * xv.z * wv.z * sz,
-                                scale * xv.w * wv.w * sw);
+            const float4 ov = make_float4(scale * xv.x * wv.x * sx,
+                                          scale * xv.y * wv.y * sy,
+                                          scale * xv.z * wv.z * sz,
+                                          scale * xv.w * wv.w * sw);
+            d4[i] = ov;
+            if (q8_row != nullptr) {
+                store_q8_1_float4(q8_row, i, ov);
+            }
         }
     } else {
         for (int col = tid; col < ncols; col += block_size) {
@@ -1213,26 +1273,51 @@ void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
     cudaStream_t stream = ctx.stream();
 
     const bool do_vec = (ncols % 4 == 0);
+    block_q8_1 * q8_1_d = nullptr;
+    const int64_t total_ne = (int64_t) ncols * nrows;
+    if (do_vec && (ncols % QK8_1 == 0) && (total_ne % MATRIX_ROW_PADDING == 0) && dst->ne[2] * dst->ne[3] <= 8) {
+        const size_t q8_nbytes = (size_t) (total_ne / QK8_1) * sizeof(block_q8_1);
+        q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream);
+    }
+
     if (ncols <= 256) {
         constexpr int bs = 64;
         const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
         if (do_vec) {
             rms_norm_gated_f32<bs, true><<<nrows, bs, shmem, stream>>>(
-                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, ncols, eps);
+                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, q8_1_d, ncols, eps);
         } else {
             rms_norm_gated_f32<bs, false><<<nrows, bs, shmem, stream>>>(
-                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, ncols, eps);
+                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, nullptr, ncols, eps);
         }
     } else {
         constexpr int bs = 256;
         const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
         if (do_vec) {
             rms_norm_gated_f32<bs, true><<<nrows, bs, shmem, stream>>>(
-                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, ncols, eps);
+                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, q8_1_d, ncols, eps);
         } else {
             rms_norm_gated_f32<bs, false><<<nrows, bs, shmem, stream>>>(
-                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, ncols, eps);
+                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, nullptr, ncols, eps);
         }
+    }
+
+    if (q8_1_d != nullptr) {
+        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no];
+        cache.src_data        = dst->data;
+        cache.src_nbytes      = ggml_nbytes(dst);
+        cache.src_type        = dst->type;
+        cache.ne10            = dst->ne[0];
+        cache.ne11            = dst->ne[1];
+        cache.ne12            = dst->ne[2];
+        cache.ne13            = dst->ne[3];
+        cache.s11             = dst->nb[1] / sizeof(float);
+        cache.s12             = dst->nb[2] / sizeof(float);
+        cache.s13             = dst->nb[3] / sizeof(float);
+        cache.ne10_padded     = ncols;
+        cache.flat_ne         = total_ne;
+        cache.valid           = true;
+        cache.populated_in_op = true;
     }
 }
 

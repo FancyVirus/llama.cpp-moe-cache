@@ -1534,26 +1534,52 @@ struct ggml_backend_cuda_context {
     // Eliminates redundant quantize_row_q8_1_cuda launches when consecutive
     // MUL_MAT / MUL_MAT_ID ops share the same input tensor (e.g. Q/K/V, gate/up/router/shexp).
     struct q8_1_cache_entry {
-        void *       buf         = nullptr;
-        size_t       buf_size    = 0;
-        const void * src_data    = nullptr;
-        size_t       src_nbytes  = 0;
-        ggml_type    src_type    = GGML_TYPE_COUNT;
-        int64_t      ne10        = 0;
-        int64_t      ne11        = 0;
-        int64_t      ne12        = 0;
-        int64_t      ne13        = 0;
-        int64_t      s11         = 0;
-        int64_t      s12         = 0;
-        int64_t      s13         = 0;
-        int64_t      ne10_padded = 0;
-        bool         valid       = false;
+        void *       buf             = nullptr;
+        size_t       buf_size        = 0;
+        const void * src_data        = nullptr;
+        size_t       src_nbytes      = 0;
+        ggml_type    src_type        = GGML_TYPE_COUNT;
+        int64_t      ne10            = 0;
+        int64_t      ne11            = 0;
+        int64_t      ne12            = 0;
+        int64_t      ne13            = 0;
+        int64_t      s11             = 0;
+        int64_t      s12             = 0;
+        int64_t      s13             = 0;
+        int64_t      ne10_padded     = 0;
+        int64_t      flat_ne         = 0;     // >0 when unpadded contiguous (allows RESHAPE hit)
+        bool         valid           = false;
+        bool         populated_in_op = false; // prevents post-fusion self-invalidation
     };
     q8_1_cache_entry q8_1_cache[GGML_CUDA_MAX_STREAMS];
+    bool in_concurrent_event = false;
+
+    void * ensure_q8_1_cache_buf(size_t needed, cudaStream_t stream) {
+        auto & cache = q8_1_cache[curr_stream_no];
+        if (cache.buf != nullptr && cache.buf_size >= needed) {
+            return cache.buf;
+        }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
+                               (cap_status != cudaStreamCaptureStatusNone);
+        if (capturing || needed > (16u << 20)) {
+            return nullptr;
+        }
+        const size_t min_alloc = needed > (1u << 20) ? needed : (size_t) (1u << 20);
+        if (cache.buf != nullptr) {
+            CUDA_CHECK(cudaFree(cache.buf));
+            cache.buf      = nullptr;
+            cache.buf_size = 0;
+        }
+        CUDA_CHECK(cudaMalloc(&cache.buf, min_alloc));
+        cache.buf_size = min_alloc;
+        return cache.buf;
+    }
 
     void invalidate_q8_1_all() {
         for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
-            q8_1_cache[s].valid = false;
+            q8_1_cache[s].valid           = false;
+            q8_1_cache[s].populated_in_op = false;
         }
     }
 
@@ -1605,6 +1631,13 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    // Multi-output sibling MUL_MAT fusion (ncols_dst == 1, !has_fusion)
+    static constexpr int GGML_CUDA_MM_MULTI_MAX = 3;
+    int          multi_n = 0;
+    const void * multi_vx[GGML_CUDA_MM_MULTI_MAX] = {};
+    float *      multi_dst[GGML_CUDA_MM_MULTI_MAX] = {};
+    uint32_t     multi_nrows[GGML_CUDA_MM_MULTI_MAX] = {};
+    uint32_t     multi_block_off[GGML_CUDA_MM_MULTI_MAX + 1] = {};
 };
 
 struct ggml_cuda_kernel_launch_params {
