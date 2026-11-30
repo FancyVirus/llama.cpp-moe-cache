@@ -1935,8 +1935,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     };
 
     // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
-    pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+    // LLAMA_GPU_EMBEDDING=1 places token_embd on GPU to eliminate Split 0 CPU + threadpool wake/pause on every decode token.
+    static const bool gpu_embd = [] {
+        const char * v = getenv("LLAMA_GPU_EMBEDDING");
+        return v && atoi(v) != 0;
+    }();
+    if (gpu_embd) {
+        pimpl->dev_input = get_layer_buft_list(0);
+    } else {
+        pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+    }
 
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);

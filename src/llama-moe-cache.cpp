@@ -1347,11 +1347,30 @@ struct llama_moe_cache::impl {
         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
         // one extra slot at the end, CUDA MMQ can read past the last expert
         n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
+        const bool sg_q3k = [] {
+            const char * v = getenv("LLAMA_MOE_CACHE_SG_Q3K");
+            return v && atoi(v) != 0;
+        }();
+        int32_t sg_et_lo_q = 0, sg_et_hi_q = 0;
+        if (const char * et = getenv("LLAMA_MOE_CACHE_SG_EDGE_TIERS"); et && *et) {
+            if (strchr(et, ',')) { sscanf(et, "%d,%d", &sg_et_lo_q, &sg_et_hi_q); } else { sg_et_lo_q = sg_et_hi_q = atoi(et); }
+        }
+        auto bank_type_for = [&](const group & g, const ggml_tensor * t) -> ggml_type {
+            const int32_t l0 = g.layers[0];
+            const bool is_edge = (sg_et_lo_q > 0 && l0 < sg_et_lo_q) || (sg_et_hi_q > 0 && l0 >= (int32_t) model.layers.size() - sg_et_hi_q);
+            if (sg_q3k && is_supergraph_layer(l0) && !is_edge &&
+                t->type == GGML_TYPE_Q4_K && (t->ne[0] % ggml_blck_size(GGML_TYPE_Q3_K) == 0)) {
+                return GGML_TYPE_Q3_K;
+            }
+            return t->type;
+        };
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment);
+                const ggml_type bt = bank_type_for(g, g.ref[ip]);
+                const size_t slice_sz = (bt == g.ref[ip]->type) ? g.ref[ip]->nb[2] : (ggml_row_size(bt, g.ref[ip]->ne[0]) * g.ref[ip]->ne[1]);
+                res += GGML_PAD(slice_sz*(n_slots + n_zero + 1), alignment);
                 for (int64_t rows : g.scale_rows[ip]) {
                     if (rows > 0) {
                         res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
@@ -1559,8 +1578,9 @@ struct llama_moe_cache::impl {
             ggml_context * ctx = devices[g.id].ctx.get();
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 const ggml_tensor * t = g.ref[ip];
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
-                GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                const ggml_type bt = bank_type_for(g, t);
+                ggml_tensor * bank = ggml_new_tensor_3d(ctx, bt, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
+                GGML_ASSERT(bt != t->type || bank->nb[2] == t->nb[2]);
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
                 llama_moe_cache_scales scale_banks = {};
@@ -1906,7 +1926,8 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 const layer & l = layers[il];
-                if (direct) {
+                const bool needs_requant = (!g.banks.empty() && g.banks[0]->type != l.experts[0]->type);
+                if (direct && !needs_requant) {
                     size_t b = 0;
                     if (upload_direct(g, l, devices[g.id].backend, false, b)) {
                         bytes_up += b;
@@ -1923,10 +1944,35 @@ struct llama_moe_cache::impl {
                 llama_prefetch(mr);
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w = l.experts[ip];
-                    const size_t sz = w->nb[2];
-                    for (const auto & f : fills) {
-                        ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + (size_t) f.expert*sz, (size_t) f.slot*sz, sz);
-                        bytes_up += sz;
+                    ggml_tensor * bank    = g.banks[ip];
+                    const size_t src_sz   = w->nb[2];
+                    const size_t dst_sz   = bank->nb[2];
+                    if (bank->type != w->type) {
+                        const int64_t nelem = w->ne[0] * w->ne[1];
+                        const auto to_float = ggml_get_type_traits(w->type)->to_float;
+                        std::vector<uint8_t> q_all(fills.size() * dst_sz);
+                        const size_t n_thr = std::min<size_t>(16, std::max<size_t>(1, fills.size()));
+                        std::vector<std::thread> pool;
+                        pool.reserve(n_thr);
+                        for (size_t t = 0; t < n_thr; ++t) {
+                            pool.emplace_back([&, t]() {
+                                std::vector<float> f32_local(nelem);
+                                for (size_t fi = t; fi < fills.size(); fi += n_thr) {
+                                    to_float((const uint8_t *) w->data + (size_t) fills[fi].expert * src_sz, f32_local.data(), nelem);
+                                    ggml_quantize_chunk(bank->type, f32_local.data(), q_all.data() + fi * dst_sz, 0, w->ne[1], w->ne[0], nullptr);
+                                }
+                            });
+                        }
+                        for (auto & th : pool) { th.join(); }
+                        for (size_t fi = 0; fi < fills.size(); ++fi) {
+                            ggml_backend_tensor_set(bank, q_all.data() + fi * dst_sz, (size_t) fills[fi].slot * dst_sz, dst_sz);
+                            bytes_up += dst_sz;
+                        }
+                    } else {
+                        for (const auto & f : fills) {
+                            ggml_backend_tensor_set(bank, (const uint8_t *) w->data + (size_t) f.expert*src_sz, (size_t) f.slot*dst_sz, dst_sz);
+                            bytes_up += dst_sz;
+                        }
                     }
                 }
                 n_up += fills.size();
@@ -2034,6 +2080,9 @@ struct llama_moe_cache::impl {
             return 0;
         }
         const binding & b = it->second;
+        if (b.cached->type != dst->type) {
+            return 0;
+        }
         const group & g = groups[layers[b.il].ig];
         if (backend != devices[g.id].backend) {
             return 0;
@@ -2604,16 +2653,34 @@ struct llama_moe_cache::impl {
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
         bool uploaded = false;
-        if (direct && !fills.empty()) {
+        const bool needs_requant = (!g.banks.empty() && g.banks[0]->type != l.experts[0]->type);
+        if (direct && !needs_requant && !fills.empty()) {
             uploaded = upload_direct(g, l, backend, true, bytes);
             if (!uploaded) {
                 bytes = 0;
                 ggml_backend_synchronize(backend);
             }
         }
+        std::vector<float> rq_f32;
+        std::vector<uint8_t> rq_dst;
         for (size_t ip = 0; ip < l.experts.size() && !uploaded; ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
+            const size_t src_sz      = w->nb[2];
+            const size_t dst_sz      = bank->nb[2];
+            if (bank->type != w->type) {
+                const int64_t nelem = w->ne[0] * w->ne[1];
+                rq_f32.resize(nelem);
+                rq_dst.resize(dst_sz);
+                const auto to_float = ggml_get_type_traits(w->type)->to_float;
+                for (const auto & f : fills) {
+                    to_float((const uint8_t *) w->data + (size_t) f.expert*src_sz, rq_f32.data(), nelem);
+                    ggml_quantize_chunk(bank->type, rq_f32.data(), rq_dst.data(), 0, w->ne[1], w->ne[0], nullptr);
+                    ggml_backend_tensor_set(bank, rq_dst.data(), (size_t) f.slot*dst_sz, dst_sz);
+                    bytes += dst_sz;
+                }
+                continue;
+            }
             const size_t expert_size = w->nb[2];
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
