@@ -165,8 +165,8 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    // we support fusion for ncols_dst = 1..4
+    if (tensor->op == GGML_OP_MUL_MAT && (dst->ne[1] < 1 || dst->ne[1] > 4)) {
         return false;
     }
 
@@ -1944,7 +1944,7 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
-// Horizontal multi-output sibling MUL_MAT matcher (ncols_dst == 1, same src1 & quant type)
+// Horizontal multi-output sibling MUL_MAT matcher (ncols_dst = 1..4, same src1 & quant type)
 static int ggml_cuda_match_multi_mmvq(const ggml_cgraph * cgraph, int i, bool check_runtime) {
     const ggml_tensor * n0 = cgraph->nodes[i];
     if (n0->op != GGML_OP_MUL_MAT || !n0->src[0] || !n0->src[1]) {
@@ -1959,7 +1959,7 @@ static int ggml_cuda_match_multi_mmvq(const ggml_cgraph * cgraph, int i, bool ch
         ggml_get_src_scale(n0, 0) != nullptr || ggml_get_op_params_i32(n0, 1) != GGML_HINT_NONE) {
         return 0;
     }
-    if (check_runtime && (n0->ne[1] != 1 || !ggml_cuda_should_fuse_mul_mat_vec_q(n0) ||
+    if (check_runtime && (n0->ne[1] < 1 || n0->ne[1] > 4 || !ggml_cuda_should_fuse_mul_mat_vec_q(n0) ||
         ggml_backend_buffer_get_usage(s0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE)) {
         return 0;
     }
@@ -1979,7 +1979,7 @@ static int ggml_cuda_match_multi_mmvq(const ggml_cgraph * cgraph, int i, bool ch
             ggml_get_src_scale(mk, 0) != nullptr || ggml_get_op_params_i32(mk, 1) != GGML_HINT_NONE) {
             break;
         }
-        if (check_runtime && (mk->ne[1] != 1 || !ggml_cuda_should_fuse_mul_mat_vec_q(mk) ||
+        if (check_runtime && (mk->ne[1] != n0->ne[1] || !ggml_cuda_should_fuse_mul_mat_vec_q(mk) ||
             ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE)) {
             break;
         }
@@ -1993,7 +1993,7 @@ static int ggml_cuda_match_multi_mmvq(const ggml_cgraph * cgraph, int i, bool ch
     return count >= 2 ? count : 0;
 }
 
-// Fused CONCAT + state CPY + SSM_CONV(d_conv=4, n_t=1) [+ SILU]
+// Fused CONCAT + state CPY + SSM_CONV(d_conv=4, n_t=1..4) [+ SILU]
 static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (i + 4 >= cgraph->n_nodes) {
         return 0;
@@ -2007,7 +2007,8 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
         cpy->op != GGML_OP_CPY || conv->op != GGML_OP_SSM_CONV) {
         return 0;
     }
-    if (cc->type != GGML_TYPE_F32 || cc->ne[0] != 4 || cc->ne[3] != 1 ||
+    const int64_t n_t = cc->ne[0] - 3;
+    if (cc->type != GGML_TYPE_F32 || n_t < 1 || n_t > 4 || cc->ne[3] != 1 ||
         !ggml_is_contiguous(cc) || ggml_get_op_params_i32(cc, 0) != 0) {
         return 0;
     }
@@ -2016,11 +2017,12 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     const ggml_tensor * w    = conv->src[1];
     if (!past || !xin || !w || past->type != GGML_TYPE_F32 || xin->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
         past->ne[0] != 3 || past->ne[1] != cc->ne[1] || past->ne[2] != cc->ne[2] || past->ne[3] != 1 || past->nb[0] != sizeof(float) ||
-        xin->ne[0] != 1 || xin->ne[1] != cc->ne[1] || xin->ne[2] != cc->ne[2] || xin->ne[3] != 1 ||
+        xin->ne[0] != n_t || xin->ne[1] != cc->ne[1] || xin->ne[2] != cc->ne[2] || xin->ne[3] != 1 ||
+        (xin->nb[0] % sizeof(float)) != 0 || (xin->nb[1] % sizeof(float)) != 0 || (xin->nb[2] % sizeof(float)) != 0 ||
         w->ne[0] != 4 || w->ne[1] != cc->ne[1] || w->ne[2] != 1 || w->ne[3] != 1 || w->nb[0] != sizeof(float)) {
         return 0;
     }
-    if (tail->view_src != cc || tail->view_offs != sizeof(float) ||
+    if (tail->view_src != cc || tail->view_offs != (size_t) n_t * sizeof(float) ||
         tail->ne[0] != 3 || tail->ne[1] != cc->ne[1] || tail->ne[2] != cc->ne[2] ||
         tail->nb[0] != sizeof(float) || tail->nb[1] != cc->nb[1] || tail->nb[2] != cc->nb[2]) {
         return 0;
@@ -2034,7 +2036,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
         return 0;
     }
     if (conv->src[0] != cc || conv->type != GGML_TYPE_F32 || !ggml_is_contiguous(conv) ||
-        conv->ne[0] != cc->ne[1] || conv->ne[1] != 1 || conv->ne[2] != cc->ne[2] || conv->ne[3] != 1) {
+        conv->ne[0] != cc->ne[1] || conv->ne[1] != n_t || conv->ne[2] != cc->ne[2] || conv->ne[3] != 1) {
         return 0;
     }
 
@@ -2070,7 +2072,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
         return 0;
     }
 
-    ggml_cuda_op_ssm_conv_state_d4_t1(*cuda_ctx, past, xin, w, cell, out, has_silu);
+    ggml_cuda_op_ssm_conv_state_d4(*cuda_ctx, past, xin, w, cell, out, has_silu);
     return has_silu ? 5 : 4;
 }
 
@@ -2698,9 +2700,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 continue;
             }
 
-            // we don't support repeating adds
+            // we don't support repeating adds (and multi-col MMVQ indexes bias with dst's stride_col_dst)
             if (bias_op == GGML_OP_ADD && (!ggml_are_same_shape(gate_bias_n->src[0], gate_bias_n->src[1]) ||
-                                           !ggml_are_same_shape(up_bias_n->src[0], up_bias_n->src[1]))) {
+                                           !ggml_are_same_shape(up_bias_n->src[0], up_bias_n->src[1]) ||
+                                           (up_n->ne[1] > 1 && (!ggml_are_same_stride(gate_bias_n, gate_bias_tensor) ||
+                                                                !ggml_are_same_stride(up_bias_n, up_bias_tensor))))) {
                 continue;
             }
 
@@ -2843,7 +2847,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             continue;
         }
 
-        if (bias_op == GGML_OP_ADD && !ggml_are_same_shape(bias_node->src[0], bias_node->src[1])) {
+        if (bias_op == GGML_OP_ADD && (!ggml_are_same_shape(bias_node->src[0], bias_node->src[1]) ||
+                                       (mm_node->ne[1] > 1 && !ggml_are_same_stride(bias_node, bias_tensor)))) {
             continue;
         }
 
@@ -3149,13 +3154,16 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
         }
 
-        // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
+        // Keep the inputs of the fused gate/up/GLU (MMVQ or MMQ) kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+            const bool mmvq_match = ok && ggml_is_quantized(up->src[0]->type) &&
+                (up->src[1]->type == GGML_TYPE_F32 || up->src[1]->type == GGML_TYPE_BF16) &&
+                up->type == GGML_TYPE_F32 && ggml_cuda_should_fuse_mul_mat(up, gate, glu);
+            if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) || mmvq_match)) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;
