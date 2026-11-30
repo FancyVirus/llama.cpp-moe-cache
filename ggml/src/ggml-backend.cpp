@@ -2278,9 +2278,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
     }
 
+    static const bool pinned_h2d_on = [] {
+        const char * v = getenv("GGML_SCHED_PINNED_H2D");
+        return v == NULL || atoi(v) != 0;
+    }();
+
     // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
-    if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+    if (!pinned_h2d_on && input != sched->zero_skipped_tensor &&
+            sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
@@ -2325,10 +2331,6 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         memset(input->data, 0, ggml_nbytes(input));
         sched->zero_skipped_tensor = NULL;
     }
-    static const bool pinned_h2d_on = [] {
-        const char * v = getenv("GGML_SCHED_PINNED_H2D");
-        return v == NULL || atoi(v) != 0;
-    }();
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
         if (pinned_h2d_on && ggml_backend_buffer_is_host(input->buffer) && !ggml_backend_buffer_is_host(input_cpy->buffer) &&
             ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) && split_backend->iface.set_tensor_async != NULL) {
