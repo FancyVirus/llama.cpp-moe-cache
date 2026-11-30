@@ -362,6 +362,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
+        ggml_tensor * pred_ids = nullptr;   // i31: [k_la, n_tokens] predicted experts for layer il + 1
     };
 
     struct binding {
@@ -563,6 +564,14 @@ struct llama_moe_cache::impl {
     size_t pf_ws_skipped[2] = {0, 0}, pf_ws_checked[2] = {0, 0}; // bytes, by arm (generation tokens)
     std::vector<uint8_t> ws_resident;
     std::vector<std::vector<int64_t>> last_cpu_tok; // [layer][expert] generated token that last computed it on the CPU
+    // i31: cross-layer quasi-hidden-state lookahead prefetch (100% lossless, prefetch-only)
+    const int32_t lookahead_k    = [] { const char * v = getenv("LLAMA_MOE_CACHE_LOOKAHEAD"); return v ? std::max(0, std::min(64, atoi(v))) : 0; }();
+    const int32_t lookahead_dist = [] { const char * v = getenv("LLAMA_MOE_CACHE_LOOKAHEAD_DIST"); return v ? std::max(1, std::min(3, atoi(v))) : 1; }();
+    const bool    lookahead_dry  = [] { const char * v = getenv("LLAMA_MOE_CACHE_LOOKAHEAD_DRY"); return v != nullptr && atoi(v) != 0; }();
+    std::vector<int32_t> pred_ids_buf;
+    std::vector<std::vector<int64_t>> la_pred_tok;   // [layer][expert] tok_gen when predicted by layer il - 1
+    std::vector<std::vector<int64_t>> la_pushed_tok; // [layer][expert] tok_gen when prefetched by layer il - 1
+    size_t la_cold_total = 0, la_cold_hit = 0, la_pred_cold = 0, la_pushed_bytes = 0, la_dup_skipped = 0;
     double io_prefetch_arm_s[2] = {0, 0};            // worker prefetch time by arm of the pushing token, under io_mutex
     size_t io_n_prefetch_arm[2] = {0, 0};
     double io_prefetch_lat_arm_s[2] = {0, 0}, io_stage_lat_arm_s[2] = {0, 0}; // push-to-done, by arm, under io_mutex
@@ -750,7 +759,12 @@ struct llama_moe_cache::impl {
 
     void init_defer() {
         pend.resize(layers.size());
-        last_cpu_tok.assign(layers.size(), std::vector<int64_t>(n_expert_model > 0 ? n_expert_model : 1024, -1));
+        const size_t ne = n_expert_model > 0 ? (size_t) n_expert_model : 1024;
+        last_cpu_tok.assign(layers.size(), std::vector<int64_t>(ne, -1));
+        if (lookahead_k > 0) {
+            la_pred_tok.assign(layers.size(), std::vector<int64_t>(ne, -1));
+            la_pushed_tok.assign(layers.size(), std::vector<int64_t>(ne, -1));
+        }
         if (!defer_env && ab_block == 0) {
             return;
         }
@@ -1801,6 +1815,13 @@ struct llama_moe_cache::impl {
 
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        const bool has_pred = lookahead_k > 0 && n_tok <= 8 && l.pred_ids != nullptr && l.pred_ids->buffer != nullptr &&
+                              ggml_is_contiguous(l.pred_ids) && l.pred_ids->type == GGML_TYPE_I32 &&
+                              il + lookahead_dist < (int32_t) layers.size() && layers[il + lookahead_dist].ig >= 0;
+        if (has_pred) {
+            pred_ids_buf.resize(ggml_nelements(l.pred_ids));
+            ggml_backend_tensor_get_async(backend, l.pred_ids, pred_ids_buf.data(), 0, ggml_nbytes(l.pred_ids));
+        }
         ggml_backend_synchronize(backend);
         lap(tm.sync);
 
@@ -2056,8 +2077,9 @@ struct llama_moe_cache::impl {
         // call: large concurrent reads instead of single-thread 4K faults inside the uploads and the CPU matmul
         // i14: in generation-sized ubatches the CPU-miss ranges go to the worker first (the matmul waits on in-flight pages
         // instead of the whole read blocking here); the upload ranges stay synchronous so the uploads never take 4K faults
+        llama_memory_ranges mr_cpu;
         if ((!direct && !fills.empty()) || !cpu.empty()) {
-            llama_memory_ranges mr, mr_cpu;
+            llama_memory_ranges mr;
             mr.reserve(l.experts.size()*(fills.size() + cpu.size()));
             for (const ggml_tensor * w : l.experts) {
                 const size_t sz = w->nb[2];
@@ -2074,6 +2096,12 @@ struct llama_moe_cache::impl {
                         if (pf_cold_on && last >= 0 && tok_gen - last <= pf_cold_n) {
                             pf_skipped_bytes[a] += sz; // i18 / i29a: touched by the CPU in the last N ubatches, likely resident
                             continue;
+                        }
+                        if (lookahead_k > 0 && !la_pushed_tok.empty() && la_pushed_tok[il][f.expert] == tok_gen) {
+                            if (w == l.experts[0]) {
+                                la_dup_skipped++;
+                            }
+                            continue; // i31: already prefetched by layer il - 1 lookahead
                         }
                         pf_pushed_bytes[a] += sz;
                     }
@@ -2123,12 +2151,49 @@ struct llama_moe_cache::impl {
                 }
                 mr_cpu.clear();
             }
-            if (!mr_cpu.empty()) {
-                worker_push(false, std::move(mr_cpu));
-            }
             if (!mr.empty()) {
                 llama_prefetch(std::move(mr));
             }
+        }
+        // i31 / i31.1: recall check + append layer il+1 lookahead ranges into the same single prefetch job as layer il
+        if (lookahead_k > 0 && n_tok <= 8 && !la_pred_tok.empty()) {
+            if (il >= lookahead_dist) {
+                for (const auto & f : cpu) {
+                    if (skipped(f.expert)) { continue; }
+                    const int64_t last = !last_cpu_tok.empty() ? last_cpu_tok[il][f.expert] : -1;
+                    if (pf_cold_on && last >= 0 && tok_gen - last <= pf_cold_n) { continue; }
+                    la_cold_total++;
+                    if (la_pred_tok[il][f.expert] == tok_gen) {
+                        la_cold_hit++;
+                    }
+                }
+            }
+            if (has_pred) {
+                const int32_t nl = il + lookahead_dist;
+                const layer & ln = layers[nl];
+                const group & gn = groups[ln.ig];
+                const int32_t * slots_n = gn.lru.slot_map[nl];
+                for (int32_t e : pred_ids_buf) {
+                    if (e < 0 || e >= n_expert_model) { continue; }
+                    if (la_pred_tok[nl][e] == tok_gen) { continue; } // dedup across tokens
+                    if (slots_n[e] < gn.n_slots) { continue; }       // already in VRAM
+                    const int64_t last = !last_cpu_tok.empty() ? last_cpu_tok[nl][e] : -1;
+                    if (pf_cold_on && last >= 0 && tok_gen - last <= pf_cold_n) { continue; } // warm in RAM
+                    la_pred_tok[nl][e] = tok_gen;
+                    la_pred_cold++;
+                    if (!lookahead_dry && to_worker) {
+                        la_pushed_tok[nl][e] = tok_gen;
+                        for (const ggml_tensor * w : ln.experts) {
+                            const size_t sz = w->nb[2];
+                            mr_cpu.push_back({ (const uint8_t *) w->data + (size_t) e*sz, sz });
+                            la_pushed_bytes += sz;
+                        }
+                    }
+                }
+            }
+        }
+        if (!mr_cpu.empty()) {
+            worker_push(false, std::move(mr_cpu));
         }
         if (!stage_job.empty()) {
             worker_push_stage(std::move(stage_job), stage_done, stage_out);
@@ -2377,6 +2442,12 @@ struct llama_moe_cache::impl {
                 skip_rank, n_skipped_total, n_cpu_total, 100.0*n_skipped_total/n_cpu_total,
                 n_skipped_arm[1], n_cpu_arm[1], n_skipped_arm[0], n_cpu_arm[0]);
         }
+        if (lookahead_k > 0 && la_cold_total > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: i31 lookahead K=%d D=%d (%s): cold-miss recall = %.1f%% (%zu/%zu), pred cold = %zu (%.1f MiB/ub), dup skipped = %zu\n",
+                lookahead_k, lookahead_dist, lookahead_dry ? "DRY" : "ACTIVE",
+                100.0*la_cold_hit/la_cold_total, la_cold_hit, la_cold_total, la_pred_cold,
+                tm_small.ubatches ? la_pushed_bytes/1048576.0/tm_small.ubatches : 0.0, la_dup_skipped);
+        }
         log_tm("ubatch  > 8", tm_large);
         if (timing && tm_small.ubatches > 0 && (io_n_prefetch > 0 || io_n_evict > 0)) {
             LLAMA_LOG_INFO("llama_moe_cache: timers io worker (%d threads): %zu prefetch jobs, %zu evict jobs; ms per ubatch <= 8: prefetch %.2f, evict %.2f "
@@ -2397,7 +2468,15 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
 }
 
-llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
+int32_t llama_moe_cache::lookahead_k() const {
+    return pimpl->lookahead_k;
+}
+
+int32_t llama_moe_cache::lookahead_dist() const {
+    return pimpl->lookahead_dist;
+}
+
+llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * pred_next_experts) const {
     // looped architectures (e.g. inkling2_loop) number the extra passes as virtual layers past the physical ones; the
     // cache is per physical layer, which the binding of the layer's expert tensor names
     int32_t il = layer.il;
@@ -2409,6 +2488,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             }
             break;
         }
+    }
+    if (il >= 0 && il < (int32_t) pimpl->layers.size()) {
+        pimpl->layers[il].pred_ids = pred_next_experts;
     }
     ggml_context * ctx0 = g.ctx0;
 

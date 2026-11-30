@@ -2510,9 +2510,36 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    // i31: cross-layer quasi-hidden-state router lookahead (100% lossless, prefetch-only)
+    ggml_tensor * pred_next_experts = nullptr;
+    if (moe_cache != nullptr && n_tokens <= 8 && il >= 0 && gate_inp != nullptr) {
+        const int32_t k_la = moe_cache->lookahead_k();
+        const int32_t d_la = moe_cache->lookahead_dist();
+        const int32_t nl   = il + d_la;
+        ggml_tensor * next_gate = (k_la > 0 && nl < (int32_t) model.layers.size()) ? model.layers[nl].ffn_gate_inp : nullptr;
+        if (next_gate != nullptr && next_gate->buffer == gate_inp->buffer &&
+                next_gate->ne[0] == cur->ne[0] && next_gate->ne[1] == n_expert) {
+            ggml_tensor * pred_logits = ggml_mul_mat(ctx0, next_gate, cur); // [n_expert, n_tokens]
+            if (model.layers[nl].ffn_gate_inp_b != nullptr) {
+                pred_logits = ggml_add(ctx0, pred_logits, model.layers[nl].ffn_gate_inp_b);
+            }
+            if (model.layers[nl].ffn_exp_probs_b != nullptr) {
+                ggml_tensor * pred_p = gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID
+                    ? ggml_sigmoid(ctx0, pred_logits)
+                    : ggml_soft_max(ctx0, pred_logits);
+                pred_logits = ggml_add(ctx0, pred_p, model.layers[nl].ffn_exp_probs_b);
+            }
+            pred_next_experts = ggml_argsort_top_k(ctx0, pred_logits, std::min<int64_t>(n_expert, k_la)); // [k_la, n_tokens]
+            if (!ggml_is_contiguous(pred_next_experts)) {
+                pred_next_experts = ggml_cont(ctx0, pred_next_experts);
+            }
+            ggml_build_forward_expand(gf, pred_next_experts);
+        }
+    }
+
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts, pred_next_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
