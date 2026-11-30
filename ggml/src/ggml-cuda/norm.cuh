@@ -25,12 +25,14 @@ void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
                                          ggml_tensor *               norm_node,
                                          ggml_tensor *               mul_node);
 
-// GDN alpha gate fusion: out = softplus(a + dt) * a_log (handles strided 4D view a directly).
+// GDN alpha/beta gate fusion: gate = softplus(a + dt) * a_log; optional beta = sigmoid(b).
 void ggml_cuda_op_gdn_alpha_gate_fused(ggml_backend_cuda_context & ctx,
                                        const ggml_tensor *         a_src,
                                        const ggml_tensor *         dt_src,
                                        const ggml_tensor *         alog_src,
-                                       ggml_tensor *               dst);
+                                       ggml_tensor *               dst,
+                                       const ggml_tensor *         b_src = nullptr,
+                                       ggml_tensor *               beta_dst = nullptr);
 
 // Gated RMSNorm fusion: out = (rms_norm(x, eps) * w) * silu(gate).
 void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
