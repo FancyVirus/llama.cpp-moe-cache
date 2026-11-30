@@ -405,6 +405,8 @@ struct server_slot {
     json json_schema;
 
     common_sampler_ptr smpl;
+    common_params_sampling smpl_params;
+    bool smpl_use_backend = false;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -465,7 +467,8 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        // Keep slot.smpl registered on ctx_tgt across prompts when reusable to avoid
+        // triggering sched_need_reserve and CUDA graph recapture on every request.
 
         // clear alora start
         alora_invocation_start = -1;
@@ -1159,6 +1162,14 @@ private:
 
         ctx_dft   = nullptr;
         model_dft = nullptr;
+
+        for (auto & s : slots) {
+            if (ctx_tgt) {
+                llama_set_sampler(ctx_tgt, s.id, nullptr);
+            }
+            s.smpl.reset();
+            s.smpl_use_backend = false;
+        }
 
         llama_init.reset();
 
@@ -2037,16 +2048,8 @@ private:
             }
         }
 
-        // initialize samplers
+        // initialize samplers (reuse existing slot.smpl when parameters match so ctx_tgt keeps its CUDA graphs)
         if (task.need_sampling()) {
-            try {
-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
-            } catch (std::exception & e) {
-                std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
-                send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
-                return false;
-            }
-
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
@@ -2056,6 +2059,54 @@ private:
 
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+
+            auto sampling_params_reusable = [](const common_params_sampling & a, const common_params_sampling & b) {
+                return a.grammar.empty() && b.grammar.empty() &&
+                       a.logit_bias.empty() && b.logit_bias.empty() &&
+                       a.logit_bias_eog.empty() && b.logit_bias_eog.empty() &&
+                       a.preserved_tokens.empty() && b.preserved_tokens.empty() &&
+                       a.reasoning_budget_tokens == -1 && b.reasoning_budget_tokens == -1 &&
+                       !a.reasoning_control && !b.reasoning_control &&
+                       a.seed == b.seed &&
+                       a.n_prev == b.n_prev && a.n_probs == b.n_probs && a.min_keep == b.min_keep &&
+                       a.top_k == b.top_k && a.top_p == b.top_p && a.min_p == b.min_p &&
+                       a.xtc_probability == b.xtc_probability && a.xtc_threshold == b.xtc_threshold &&
+                       a.typ_p == b.typ_p && a.temp == b.temp &&
+                       a.dynatemp_range == b.dynatemp_range && a.dynatemp_exponent == b.dynatemp_exponent &&
+                       a.penalty_last_n == b.penalty_last_n && a.penalty_repeat == b.penalty_repeat &&
+                       a.penalty_freq == b.penalty_freq && a.penalty_present == b.penalty_present &&
+                       a.dry_multiplier == b.dry_multiplier && a.dry_base == b.dry_base &&
+                       a.dry_allowed_length == b.dry_allowed_length && a.dry_penalty_last_n == b.dry_penalty_last_n &&
+                       a.adaptive_target == b.adaptive_target && a.adaptive_decay == b.adaptive_decay &&
+                       a.mirostat == b.mirostat && a.top_n_sigma == b.top_n_sigma &&
+                       a.mirostat_tau == b.mirostat_tau && a.mirostat_eta == b.mirostat_eta &&
+                       a.ignore_eos == b.ignore_eos && a.no_perf == b.no_perf &&
+                       a.user_sampling_config == b.user_sampling_config &&
+                       a.dry_sequence_breakers == b.dry_sequence_breakers &&
+                       a.samplers == b.samplers &&
+                       a.backend_sampling == b.backend_sampling;
+            };
+
+            const bool can_reuse_smpl = slot.smpl &&
+                                        slot.smpl_use_backend == use_backend_sampling &&
+                                        sampling_params_reusable(slot.smpl_params, task.params.sampling);
+
+            if (can_reuse_smpl) {
+                common_sampler_reset(slot.smpl.get());
+            } else {
+                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                try {
+                    slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                } catch (std::exception & e) {
+                    slot.smpl.reset();
+                    slot.smpl_use_backend = false;
+                    std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
+                    send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
+                    return false;
+                }
+                slot.smpl_params      = task.params.sampling;
+                slot.smpl_use_backend = use_backend_sampling;
+            }
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
@@ -2074,7 +2125,9 @@ private:
                 slot.spec_synth_rng.seed(seed);
             }
         } else {
+            llama_set_sampler(ctx_tgt, slot.id, nullptr);
             slot.smpl.reset();
+            slot.smpl_use_backend = false;
         }
 
         // the per-request limit takes priority over the global one
