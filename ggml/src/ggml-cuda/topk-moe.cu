@@ -14,6 +14,9 @@ struct topk_moe_config {
     int   n_groups;
     int   n_group_used;
     float norm_bias;
+    int   k_min;
+    float tau_rel;
+    float tau_mass;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -264,7 +267,19 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     ggml_cuda_pdl_lc();
+    float w0_val = 0.0f;
+    float cum_wt = 0.0f;
+    bool  pruned = false;
     for (int k = 0; k < n_expert_used; k++) {
+        if (pruned) {
+            if ((k & (warp_size - 1)) == threadIdx.x) {
+                output_weights[k / warp_size] = config.delayed_softmax ? -INFINITY : 0.0f;
+            }
+            if (threadIdx.x == 0) {
+                ids[k] = -1;
+            }
+            continue;
+        }
         float max_val    = wt[0];
         int   max_expert = threadIdx.x;
 
@@ -320,6 +335,23 @@ __global__ void topk_moe_cuda(const float *         logits,
                 wt[max_expert / warp_size] = -INFINITY;
             }
         }
+
+        if (k == 0) {
+            w0_val = max_val;
+        }
+        if (config.k_min > 0 && k >= config.k_min &&
+            ((config.tau_rel > 0.0f && max_val < config.tau_rel * w0_val) ||
+             (config.tau_mass > 0.0f && cum_wt >= config.tau_mass))) {
+            pruned = true;
+            if ((k & (warp_size - 1)) == threadIdx.x) {
+                output_weights[k / warp_size] = config.delayed_softmax ? -INFINITY : 0.0f;
+            }
+            if (threadIdx.x == 0) {
+                ids[k] = -1;
+            }
+            continue;
+        }
+        cum_wt += max_val;
 
         if ((k & (warp_size - 1)) == threadIdx.x) {
             output_weights[k / warp_size] = max_val;
@@ -472,6 +504,11 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
         clamp_val = ggml_get_op_params_f32(denom, 0);
     }
 
+    static const int   dyn_k_min    = [] { const char * v = getenv("LLAMA_MOE_TOPK_MIN");      return v && *v ? atoi(v) : 0; }();
+    static const float dyn_tau_rel  = [] { const char * v = getenv("LLAMA_MOE_TOPK_TAU_REL");  return v && *v ? (float) atof(v) : 0.0f; }();
+    static const float dyn_tau_mass = [] { const char * v = getenv("LLAMA_MOE_TOPK_TAU_MASS"); return v && *v ? (float) atof(v) : 0.0f; }();
+    const bool enable_dyn = (dyn_k_min > 0) && (dyn_tau_rel > 0.0f || dyn_tau_mass > 0.0f) && (n_rows <= 8);
+
     topk_moe_config config;
     config.use_sigmoid       = args.sigmoid;
     config.use_sqrt_softplus = args.sqrt_softplus;
@@ -480,6 +517,9 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
     config.norm_bias         = norm_bias;
+    config.k_min             = enable_dyn ? dyn_k_min : 0;
+    config.tau_rel           = enable_dyn ? dyn_tau_rel : 0.0f;
+    config.tau_mass          = enable_dyn ? dyn_tau_mass : 0.0f;
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,

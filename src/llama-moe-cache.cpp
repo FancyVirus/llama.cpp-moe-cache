@@ -209,6 +209,9 @@ struct moe_cache_lru {
         }
         uniq.clear();
         for (size_t i = 0; i < n_ids; ++i) {
+            if (ids[i] < 0) {
+                continue;
+            }
             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
             if (seen[ids[i]] != seen_gen) {
                 seen[ids[i]] = seen_gen;
@@ -1301,8 +1304,25 @@ struct llama_moe_cache::impl {
             }
             const int32_t id = (int32_t) (it_dev - devices.begin());
             const bool sg_il = is_supergraph_layer((int32_t) il);
+            // Optional 2-tier pure-VRAM SG: isolate edge layers into their own weighted SG group (LLAMA_MOE_CACHE_SG_EDGE_TIERS=lo,hi + LLAMA_MOE_CACHE_SG_EDGE_WEIGHT=W).
+            int32_t sg_edge_lo = 0, sg_edge_hi = 0;
+            if (const char * et = getenv("LLAMA_MOE_CACHE_SG_EDGE_TIERS"); et && *et) {
+                if (strchr(et, ',')) {
+                    sscanf(et, "%d,%d", &sg_edge_lo, &sg_edge_hi);
+                } else {
+                    sg_edge_lo = sg_edge_hi = atoi(et);
+                }
+            }
+            auto is_sg_edge_tier = [&](int32_t l) -> bool {
+                return (sg_edge_lo > 0 && l < sg_edge_lo) || (sg_edge_hi > 0 && l >= (int32_t) model.layers.size() - sg_edge_hi);
+            };
+            const int tier_il = (sg_il && is_sg_edge_tier((int32_t) il)) ? 2 : (sg_il ? 1 : 0);
+            auto tier_of = [&](int32_t l) -> int {
+                const bool s = is_supergraph_layer(l);
+                return (s && is_sg_edge_tier(l)) ? 2 : (s ? 1 : 0);
+            };
             auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) {
-                return g.id == id && is_supergraph_layer(g.layers[0]) == sg_il && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows;
+                return g.id == id && tier_of(g.layers[0]) == tier_il && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows;
             });
             if (it == groups.end()) {
                 groups.emplace_back();
@@ -1396,28 +1416,95 @@ struct llama_moe_cache::impl {
             const char * v = getenv("LLAMA_MOE_CACHE_SG_SHARE");
             return v && *v ? std::clamp(atof(v), 0.0, 0.98) : 0.0;
         }();
+        const double sg_edge_weight = [] {
+            const char * v = getenv("LLAMA_MOE_CACHE_SG_EDGE_WEIGHT");
+            return v && *v ? std::max(1.0, atof(v)) : 1.0;
+        }();
+        int32_t sg_et_lo = 0, sg_et_hi = 0;
+        if (const char * et = getenv("LLAMA_MOE_CACHE_SG_EDGE_TIERS"); et && *et) {
+            if (strchr(et, ',')) { sscanf(et, "%d,%d", &sg_et_lo, &sg_et_hi); } else { sg_et_lo = sg_et_hi = atoi(et); }
+        }
+        auto is_sg_et = [&](int32_t l) -> bool {
+            return is_supergraph_layer(l) && ((sg_et_lo > 0 && l < sg_et_lo) || (sg_et_hi > 0 && l >= (int32_t) model.layers.size() - sg_et_hi));
+        };
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
-        for (group & g : groups) {
-            const device & d = devices[g.id];
-            const int32_t n_expert  = g.ref[0]->ne[2];
-            double group_frac = (double) g.host_bytes / d.host_bytes;
-            if (sg_share > 0.0) {
-                size_t sg_bytes = 0, edge_bytes = 0;
-                for (const group & o : groups) {
-                    if (o.id == g.id) {
-                        if (is_supergraph_layer(o.layers[0])) { sg_bytes += o.host_bytes; } else { edge_bytes += o.host_bytes; }
+        // Pre-compute per-group slot counts with water-filling so capped 100%-resident edge groups
+        // donate any leftover budget back to the remaining groups on the same device.
+        std::vector<int32_t> group_slots(groups.size(), 0);
+        if (sg_edge_weight > 1.0 && (sg_et_lo > 0 || sg_et_hi > 0)) {
+            for (size_t di = 0; di < devices.size(); ++di) {
+                const device & d = devices[di];
+                if (d.host_bytes == 0) { continue; }
+                size_t rem_budget = (size_t) ((double) size * d.split / split_sum);
+                std::vector<bool> done(groups.size(), false);
+                for (int pass = 0; pass < 4; ++pass) {
+                    double w_sum = 0.0;
+                    for (size_t gi = 0; gi < groups.size(); ++gi) {
+                        if (groups[gi].id == (int32_t) di && !done[gi]) {
+                            w_sum += (double) groups[gi].host_bytes * (is_sg_et(groups[gi].layers[0]) ? sg_edge_weight : 1.0);
+                        }
+                    }
+                    if (w_sum <= 0.0) { break; }
+                    bool any_capped = false;
+                    for (size_t gi = 0; gi < groups.size(); ++gi) {
+                        if (groups[gi].id != (int32_t) di || done[gi]) { continue; }
+                        const group & g = groups[gi];
+                        const int32_t n_expert  = g.ref[0]->ne[2];
+                        const int32_t max_slots = (int32_t) g.layers.size() * n_expert;
+                        const double w = (double) g.host_bytes * (is_sg_et(g.layers[0]) ? sg_edge_weight : 1.0);
+                        const size_t b = (size_t) ((double) rem_budget * w / w_sum);
+                        const size_t full_sz = alloc_size(g, max_slots);
+                        if (full_sz <= b) {
+                            group_slots[gi] = max_slots;
+                            rem_budget = (rem_budget > full_sz) ? (rem_budget - full_sz) : 0;
+                            done[gi] = true;
+                            any_capped = true;
+                        }
+                    }
+                    if (!any_capped) {
+                        for (size_t gi = 0; gi < groups.size(); ++gi) {
+                            if (groups[gi].id != (int32_t) di || done[gi]) { continue; }
+                            const group & g = groups[gi];
+                            const int32_t n_expert  = g.ref[0]->ne[2];
+                            const int32_t max_slots = (int32_t) g.layers.size() * n_expert;
+                            const double w = (double) g.host_bytes * (is_sg_et(g.layers[0]) ? sg_edge_weight : 1.0);
+                            const size_t b = (size_t) ((double) rem_budget * w / w_sum);
+                            int32_t ns = 0;
+                            while (ns < max_slots && alloc_size(g, ns + 1) <= b) { ns++; }
+                            group_slots[gi] = ns;
+                            done[gi] = true;
+                        }
+                        break;
                     }
                 }
-                if (sg_bytes > 0 && edge_bytes > 0) {
-                    const bool is_sg = is_supergraph_layer(g.layers[0]);
-                    group_frac = is_sg ? (sg_share * g.host_bytes / sg_bytes) : ((1.0 - sg_share) * g.host_bytes / edge_bytes);
-                }
             }
-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*group_frac);
-            const int32_t max_slots = g.layers.size()*n_expert;
-            while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
-                g.n_slots++;
+        }
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            group & g = groups[gi];
+            const device & d = devices[g.id];
+            const int32_t n_expert  = g.ref[0]->ne[2];
+            if (sg_edge_weight > 1.0 && (sg_et_lo > 0 || sg_et_hi > 0)) {
+                g.n_slots = group_slots[gi];
+            } else {
+                double group_frac = (double) g.host_bytes / d.host_bytes;
+                if (sg_share > 0.0) {
+                    size_t sg_bytes = 0, edge_bytes = 0;
+                    for (const group & o : groups) {
+                        if (o.id == g.id) {
+                            if (is_supergraph_layer(o.layers[0])) { sg_bytes += o.host_bytes; } else { edge_bytes += o.host_bytes; }
+                        }
+                    }
+                    if (sg_bytes > 0 && edge_bytes > 0) {
+                        const bool is_sg = is_supergraph_layer(g.layers[0]);
+                        group_frac = is_sg ? (sg_share * g.host_bytes / sg_bytes) : ((1.0 - sg_share) * g.host_bytes / edge_bytes);
+                    }
+                }
+                const size_t  budget    = (size_t) ((double) size*d.split/split_sum*group_frac);
+                const int32_t max_slots = g.layers.size()*n_expert;
+                while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+                    g.n_slots++;
+                }
             }
             if (g.n_slots < n_expert_used) {
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
@@ -1793,9 +1880,11 @@ struct llama_moe_cache::impl {
                 continue;
             }
             std::vector<cand> cs;
+            const bool full_res = (g.n_slots >= (int32_t) g.layers.size() * n_expert_model);
             for (int32_t il : g.layers) {
                 for (int32_t e = 0; e < n_expert_model; ++e) {
-                    if (const uint32_t c = cnt[(size_t) il*n_expert_model + e]; c > 0) {
+                    const uint32_t c = cnt[(size_t) il*n_expert_model + e];
+                    if (c > 0 || full_res) {
                         cs.push_back({ c, il, e });
                     }
                 }
@@ -2799,19 +2888,43 @@ int32_t llama_moe_cache::lookahead_dist() const {
     return pimpl->lookahead_dist;
 }
 
+static bool sg_is_edge_tier_layer(int32_t il, int32_t n_layers) {
+    static int32_t lo = -1, hi = -1;
+    if (lo < 0) {
+        lo = hi = 0;
+        if (const char * et = getenv("LLAMA_MOE_CACHE_SG_EDGE_TIERS"); et && *et) {
+            if (strchr(et, ',')) { sscanf(et, "%d,%d", &lo, &hi); } else { lo = hi = atoi(et); }
+        }
+    }
+    return (lo > 0 && il < lo) || (hi > 0 && il >= n_layers - hi);
+}
+
+static bool sg_refresh_edge_only_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_REFRESH_EDGE");
+        return v && atoi(v) != 0;
+    }();
+    return on;
+}
+
 ggml_tensor * llama_moe_cache::route_bias(int32_t il) const {
     if (il < 0 || il >= (int32_t) pimpl->layers.size()) {
         return nullptr;
     }
-    // During SG_REFRESH, route SG layers 100% unbiased so true domain experts are discovered and admitted
-    if (pimpl->sg_refresh_active && pimpl->layers[il].slot_map_dev != nullptr) {
+    // During SG_REFRESH, route refreshed SG layers 100% unbiased so true domain experts are discovered and admitted
+    const bool refresh_il = pimpl->sg_refresh_active && pimpl->layers[il].slot_map_dev != nullptr &&
+        (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()));
+    if (refresh_il) {
         return nullptr;
     }
     return pimpl->layers[il].route_bias;
 }
 
 bool llama_moe_cache::is_supergraph(int32_t il) const {
-    return !pimpl->sg_refresh_active && pimpl->is_supergraph_layer(il);
+    const bool refresh_il = pimpl->sg_refresh_active && il >= 0 && il < (int32_t) pimpl->layers.size() &&
+        pimpl->layers[il].slot_map_dev != nullptr &&
+        (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()));
+    return !refresh_il && pimpl->is_supergraph_layer(il);
 }
 
 int64_t llama_moe_cache::supergraph_max_tok() const {
@@ -2860,7 +2973,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
 
-    const bool sg_refresh_layer = pimpl->sg_refresh_active && il >= 0 && il < (int32_t) pimpl->layers.size() && pimpl->layers[il].slot_map_dev != nullptr;
+    const bool sg_refresh_layer = pimpl->sg_refresh_active && il >= 0 && il < (int32_t) pimpl->layers.size() &&
+        pimpl->layers[il].slot_map_dev != nullptr &&
+        (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()));
     ggml_tensor * cpu_map  = (cpu_part && !sg_refresh_layer) ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
@@ -2891,7 +3006,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     // Zero-Sync Pure-VRAM Super-Graph: for protected middle layers on decode / speculative verify (n_tokens <= supergraph_max_tok),
     // read GPU-resident slot_map_dev directly with no host-weight split, no copy() callback, and no CPU split.
-    if (!pimpl->sg_refresh_active && selected_experts->ne[1] <= pimpl->supergraph_max_tok && pimpl->layers[il].slot_map_dev != nullptr) {
+    if (!sg_refresh_layer && selected_experts->ne[1] <= pimpl->supergraph_max_tok && pimpl->layers[il].slot_map_dev != nullptr) {
         ggml_tensor * slots = ggml_get_rows(ctx0, pimpl->layers[il].slot_map_dev, ids);
         if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
             return {};
