@@ -1222,6 +1222,45 @@ void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
     }
 }
 
+template <bool has_add>
+static __global__ void scalar_sigmoid_mul_add_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ s,
+        const float * __restrict__ add,
+        float * __restrict__ dst,
+        const int ncols,
+        const int n_total) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_total) {
+        return;
+    }
+    const int row = idx / ncols;
+    const float g = 1.0f / (1.0f + expf(-s[row]));
+    float v = x[idx] * g;
+    if constexpr (has_add) {
+        v += add[idx];
+    }
+    dst[idx] = v;
+}
+
+void ggml_cuda_op_scalar_sigmoid_mul_add_fused(ggml_backend_cuda_context & ctx,
+                                               const ggml_tensor *         x_src,
+                                               const ggml_tensor *         s_src,
+                                               const ggml_tensor *         add_src,
+                                               ggml_tensor *               dst) {
+    const int ncols   = (int) x_src->ne[0];
+    const int n_total = (int) ggml_nelements(dst);
+    constexpr int bs  = 256;
+    const int nblocks = (n_total + bs - 1) / bs;
+    if (add_src != nullptr) {
+        scalar_sigmoid_mul_add_f32<true><<<nblocks, bs, 0, ctx.stream()>>>(
+            (const float *) x_src->data, (const float *) s_src->data, (const float *) add_src->data, (float *) dst->data, ncols, n_total);
+    } else {
+        scalar_sigmoid_mul_add_f32<false><<<nblocks, bs, 0, ctx.stream()>>>(
+            (const float *) x_src->data, (const float *) s_src->data, nullptr, (float *) dst->data, ncols, n_total);
+    }
+}
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients
     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass
