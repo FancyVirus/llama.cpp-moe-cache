@@ -1518,6 +1518,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
 
+    // Online F32 -> Q8_0 quantization of MoE router gates at load (LLAMA_MOE_ROUTER_Q8=1, model-agnostic)
+    static const bool router_q8 = [] {
+        const char * v = getenv("LLAMA_MOE_ROUTER_Q8");
+        return v && atoi(v) != 0;
+    }();
+    if (router_q8 && tn.tensor == LLM_TENSOR_FFN_GATE_INP && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+            t_meta.type == GGML_TYPE_F32 && (t_meta.ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0)) {
+        t_meta.type  = GGML_TYPE_Q8_0;
+        t_meta.nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+        t_meta.nb[1] = ggml_row_size(GGML_TYPE_Q8_0, t_meta.ne[0]);
+        t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
+        t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
+    }
+
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
         return nullptr;
@@ -1878,6 +1892,29 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        const size_t src_nbytes = ggml_nbytes(weight->tensor);
+        if (cur->type == GGML_TYPE_Q8_0 && weight->tensor->type == GGML_TYPE_F32) {
+            std::vector<float> f32_tmp;
+            const float * src_f32 = nullptr;
+            if (use_mmap || lazy.has(cur)) {
+                src_f32 = (const float *) ((const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs);
+            } else {
+                f32_tmp.resize(src_nbytes / sizeof(float));
+                const auto & file = files.at(weight->idx);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(f32_tmp.data(), src_nbytes);
+                src_f32 = f32_tmp.data();
+            }
+            std::vector<uint8_t> q8_tmp(n_size);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, src_f32, q8_tmp.data(), 0, ggml_nrows(cur), cur->ne[0], nullptr);
+            if (check_tensors && !ggml_validate_row_data(cur->type, q8_tmp.data(), n_size)) {
+                throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+            }
+            ggml_backend_tensor_set(cur, q8_tmp.data(), 0, n_size);
+            size_done += src_nbytes;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 

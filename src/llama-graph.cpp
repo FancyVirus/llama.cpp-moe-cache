@@ -1864,11 +1864,42 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+static std::tuple<int64_t, int64_t, int64_t> llama_lm_head_shortlist(const llama_vocab & vocab) {
+    static const int64_t n_req = [] {
+        const char * v = getenv("LLAMA_LM_HEAD_SHORTLIST");
+        return v && *v ? (int64_t) atoi(v) : 0;
+    }();
+    const int64_t n_vocab = vocab.n_tokens();
+    if (n_req <= 0 || n_req >= n_vocab) { return { n_vocab, n_vocab, 0 }; }
+    const int64_t min_special = std::min<int64_t>({
+        vocab.token_eos() >= 0 ? (int64_t) vocab.token_eos() : n_vocab,
+        vocab.token_eot() >= 0 ? (int64_t) vocab.token_eot() : n_vocab,
+        n_vocab - 320
+    });
+    const int64_t tail_start = std::max<int64_t>(n_req, min_special & ~31LL);
+    return { n_req, tail_start, n_vocab - tail_start };
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    if (w == model.output && loras->empty() && get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr) {
+        auto [n_head, tail_start, n_tail] = llama_lm_head_shortlist(model.vocab);
+        if (n_head < tail_start) {
+            const int64_t ne0 = w->ne[0];
+            const size_t  nb1 = w->nb[1];
+            ggml_tensor * l_head = ggml_mul_mat(ctx0, ggml_view_2d(ctx0, w, ne0, n_head, nb1, 0), cur_mm);
+            ggml_tensor * res = l_head;
+            if (n_tail > 0) {
+                ggml_tensor * l_tail = ggml_mul_mat(ctx0, ggml_view_2d(ctx0, w, ne0, n_tail, nb1, (size_t) tail_start * nb1), cur_mm);
+                res = ggml_concat(ctx0, l_head, l_tail, 0);
+            }
+            prec_policy.apply(res, w);
+            return res;
+        }
+    }
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
 
     if (w->type == GGML_TYPE_NVFP4) {
@@ -2394,14 +2425,30 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
-    // Layer-wise heterogeneous Top-K: optionally use fewer active experts on Super-Graph layers during decode
-    static const int64_t sg_topk = [] {
-        const char * v = getenv("LLAMA_MOE_CACHE_SG_TOPK");
-        return v && *v ? (int64_t) atoi(v) : 0;
+    // Layer-wise heterogeneous Top-K: scalar "6" or schedule "6,12-35:4,18-26:2" (model-agnostic)
+    static const auto sg_topk_arr = [&]() {
+        std::vector<int64_t> k(hparams.n_layer(), 0);
+        if (const char * v = getenv("LLAMA_MOE_CACHE_SG_TOPK"); v && *v) {
+            for (const char * p = v; *p; ) {
+                char * e = nullptr;
+                int64_t a = strtol(p, &e, 10), b = a, val = a;
+                if (e == p) { break; }
+                if (*e == '-') { b = strtol(e + 1, &e, 10); }
+                if (*e == ':') {
+                    val = strtol(e + 1, &e, 10);
+                    for (int64_t i = std::max<int64_t>(0, a); i <= std::min<int64_t>((int64_t) hparams.n_layer() - 1, b); ++i) { k[(size_t) i] = val; }
+                } else {
+                    std::fill(k.begin(), k.end(), val);
+                }
+                p = (*e == ',') ? e + 1 : e;
+            }
+        }
+        return k;
     }();
-    if (selected_experts_in == nullptr && moe_cache != nullptr && n_tokens <= moe_cache->supergraph_max_tok() && il >= 0 &&
-            moe_cache->is_supergraph(il) && sg_topk > 0 && sg_topk < n_expert_used) {
-        n_expert_used = sg_topk;
+    if (selected_experts_in == nullptr && moe_cache != nullptr && n_tokens <= moe_cache->supergraph_max_tok() &&
+            il >= 0 && il < (int) sg_topk_arr.size() && moe_cache->is_supergraph(il) &&
+            sg_topk_arr[(size_t) il] > 0 && sg_topk_arr[(size_t) il] < n_expert_used) {
+        n_expert_used = sg_topk_arr[(size_t) il];
     }
 
     ggml_tensor * logits = nullptr;

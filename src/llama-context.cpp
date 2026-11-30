@@ -160,6 +160,69 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+struct llama_bi_prof {
+    struct stat { double full = 0, ffn = 0; int64_t n_full = 0, n_ffn = 0; };
+    std::vector<stat> st;
+    std::vector<float> prev, mid, cur;
+    int prev_il = -2, mid_il = -2;
+    int64_t dumps = 0;
+    static double bi(const std::vector<float> & a, const std::vector<float> & b) {
+        double dot = 0, na = 0, nb = 0;
+        for (size_t i = 0; i < a.size(); ++i) { dot += (double) a[i]*b[i]; na += (double) a[i]*a[i]; nb += (double) b[i]*b[i]; }
+        return 1.0 - dot / (sqrt(na * nb) + 1e-12);
+    }
+    void print(const llama_hparams & hp) const {
+        std::vector<int> ord;
+        for (int i = 0; i < (int) st.size(); ++i) if (st[i].n_full > 0) ord.push_back(i);
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+            return (st[a].full / st[a].n_full) < (st[b].full / st[b].n_full);
+        });
+        fprintf(stderr, "\n=== LLAMA_BI_PROFILE (sorted by lowest full_BI, n=%lld) ===\n", (long long) (ord.empty() ? 0 : st[ord[0]].n_full));
+        for (int il : ord) {
+            fprintf(stderr, "layer %2d [%s]: full_BI=%.5f  ffn_BI=%.5f\n",
+                il, hp.is_recr((uint32_t) il) ? "GDN" : "GQA",
+                st[il].full / st[il].n_full, st[il].n_ffn ? st[il].ffn / st[il].n_ffn : 0.0);
+        }
+        fflush(stderr);
+    }
+};
+static llama_bi_prof g_bi_prof;
+
+static bool llama_bi_eval_cb(ggml_tensor * t, bool ask, void * ud) {
+    const bool is_emb = strcmp(t->name, "model.embed_tokens") == 0 || strcmp(t->name, "inp_embd") == 0;
+    const bool is_att = strncmp(t->name, "attn_residual-", 14) == 0 || strncmp(t->name, "ffn_inp-", 8) == 0;
+    const bool is_out = strncmp(t->name, "l_out-", 6) == 0;
+    if (ask) { return t->type == GGML_TYPE_F32 && t->ne[1] == 1 && (is_emb || is_att || is_out); }
+    auto & p = g_bi_prof;
+    p.cur.resize(ggml_nelements(t));
+    ggml_backend_tensor_get(t, p.cur.data(), 0, ggml_nbytes(t));
+    if (is_emb) { p.prev.swap(p.cur); p.prev_il = -1; return true; }
+    const int il = atoi(t->name + (strncmp(t->name, "attn_residual-", 14) == 0 ? 14 : strncmp(t->name, "ffn_inp-", 8) == 0 ? 8 : 6));
+    if (il >= (int) p.st.size()) { p.st.resize(il + 1); }
+    if (is_att) { p.mid.swap(p.cur); p.mid_il = il; return true; }
+    if (p.prev_il == il - 1 && p.prev.size() == p.cur.size()) { p.st[il].full += p.bi(p.prev, p.cur); p.st[il].n_full++; }
+    if (p.mid_il  == il     && p.mid.size()  == p.cur.size()) { p.st[il].ffn  += p.bi(p.mid,  p.cur); p.st[il].n_ffn++;  }
+    p.prev.swap(p.cur); p.prev_il = il;
+    if (il == (int) ((const llama_hparams *) ud)->n_layer() - 1 && (++p.dumps % 128) == 0) { p.print(*(const llama_hparams *) ud); }
+    return true;
+}
+
+static std::tuple<int64_t, int64_t, int64_t> llama_ctx_lm_head_shortlist(const llama_vocab & vocab) {
+    static const int64_t n_req = [] {
+        const char * v = getenv("LLAMA_LM_HEAD_SHORTLIST");
+        return v && *v ? (int64_t) atoi(v) : 0;
+    }();
+    const int64_t n_vocab = vocab.n_tokens();
+    if (n_req <= 0 || n_req >= n_vocab) { return { n_vocab, n_vocab, 0 }; }
+    const int64_t min_special = std::min<int64_t>({
+        vocab.token_eos() >= 0 ? (int64_t) vocab.token_eos() : n_vocab,
+        vocab.token_eot() >= 0 ? (int64_t) vocab.token_eot() : n_vocab,
+        n_vocab - 320
+    });
+    const int64_t tail_start = std::max<int64_t>(n_req, min_special & ~31LL);
+    return { n_req, tail_start, n_vocab - tail_start };
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -232,6 +295,10 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+    if (!cparams.cb_eval && getenv("LLAMA_BI_PROFILE") && atoi(getenv("LLAMA_BI_PROFILE")) != 0) {
+        cparams.cb_eval           = llama_bi_eval_cb;
+        cparams.cb_eval_user_data = (void *) &model.hparams;
+    }
 
     cparams.ctx_other = nullptr;
 
@@ -650,6 +717,7 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    if (cparams.cb_eval == llama_bi_eval_cb) { g_bi_prof.print(model.hparams); }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -1252,7 +1320,10 @@ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
     try {
         const int64_t row = output_resolve_row(idx);
         GGML_ASSERT(row < (int64_t) sampling.sampled.size);
-        return sampling.sampled.data[row];
+        llama_token tok = sampling.sampled.data[row];
+        auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(model.vocab);
+        if (n_head < tail_start && tok >= n_head) { tok += (llama_token) (tail_start - n_head); }
+        return tok;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid backend sampled token id %d, reason: %s\n", __func__, idx, err.what());
         return LLAMA_TOKEN_NULL;
@@ -2434,7 +2505,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                const int64_t n_short = t_logits->ne[0];
+                if (n_short == n_vocab) {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                } else {
+                    auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(vocab);
+                    for (int64_t o = 0; o < n_outputs; ++o) {
+                        ggml_backend_tensor_get_async(backend_res, t_logits, logits_out + o*n_vocab,
+                            (size_t) (o*n_short)*sizeof(float), (size_t) n_head*sizeof(float));
+                        if (n_tail > 0) {
+                            ggml_backend_tensor_get_async(backend_res, t_logits, logits_out + o*n_vocab + tail_start,
+                                (size_t) (o*n_short + n_head)*sizeof(float), (size_t) n_tail*sizeof(float));
+                        }
+                    }
+                }
                 // llama-fn debug: LLAMA_NAN_CHECK=1 logs outputs with non-finite logits (position = output index in the batch)
                 static const bool nan_check = [] { const char * v = getenv("LLAMA_NAN_CHECK"); return v && atoi(v) != 0; }();
                 static int64_t n_ubatch_seen = 0;
@@ -2742,6 +2826,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     uint8_t * base = (uint8_t *) output_base;
 
     logits = has_logits ? buffer_view<float>{output_base, logits.size} : buffer_view<float>{nullptr, 0};
+    if (has_logits && logits.data != nullptr) {
+        auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(model.vocab);
+        if (n_head < tail_start) {
+            std::fill_n(logits.data, logits.size, -INFINITY);
+        }
+    }
     offset += logits.size * sizeof(float);
 
     embd = has_embd ? buffer_view<float>{(float *) (base + offset), embd.size} : buffer_view<float>{nullptr, 0};
