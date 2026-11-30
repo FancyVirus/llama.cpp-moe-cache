@@ -463,6 +463,10 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
     ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
     cb(gate, "gate", il);
 
+    // Expand beta immediately before gate so GDN beta+alpha dual-output fusion matches, and before q/k L2+repeat+GDN fusion
+    ggml_build_forward_expand(gf, beta);
+    ggml_build_forward_expand(gf, gate);
+
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
 
@@ -513,6 +517,12 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
     cb(q_conv, "q_conv", il);
     cb(k_conv, "k_conv", il);
     cb(v_conv, "v_conv", il);
+
+    // Expand views & state before q/k L2-norm + repeat so pre-delta L2+repeat+GDN fusion sees a contiguous chain
+    ggml_build_forward_expand(gf, v_conv);
+    ggml_build_forward_expand(gf, state);
+    ggml_build_forward_expand(gf, beta);
+    ggml_build_forward_expand(gf, gate);
 
 
     const float eps_norm = hparams.f_norm_rms_eps;

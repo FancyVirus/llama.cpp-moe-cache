@@ -57,8 +57,9 @@ static llama_token get_token(const std::vector<llama_token> & inp, const std::ve
 }
 
 // If sample size or percentage are below these thresholds the draft is aborted early:
-constexpr int    draft_min_sample_size_lax[LLAMA_NGRAM_MAX] = { 2,  2,  1,  1};
-constexpr int        draft_min_percent_lax[LLAMA_NGRAM_MAX] = {66, 50, 50, 50};
+// Suppress noisy 1-gram and coin-flip 2-gram drafts so speculative verify never dips below 1-tok baseline.
+constexpr int    draft_min_sample_size_lax[LLAMA_NGRAM_MAX] = {999,  3,  1,  1};
+constexpr int        draft_min_percent_lax[LLAMA_NGRAM_MAX] = { 95, 70, 55, 50};
 constexpr int draft_min_sample_size_strict[LLAMA_NGRAM_MAX] = { 4,  3,  2,  2};
 constexpr int     draft_min_percent_strict[LLAMA_NGRAM_MAX] = {75, 66, 66, 66};
 
