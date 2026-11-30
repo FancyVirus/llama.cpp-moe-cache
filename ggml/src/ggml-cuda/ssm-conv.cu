@@ -206,3 +206,54 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
                           out->nb[2], nc, nr, n_t, n_s, stream);
     }
 }
+
+// Fused CONCAT(past, xin) + state CPY(tail->cell) + SSM_CONV(d_conv=4, n_t=1) [+ SILU]
+// NOTE: past and state_dst may alias identically (in-place conv state); omit __restrict__ on both.
+template <bool apply_silu>
+static __global__ void ssm_conv_state_d4_t1_f32(
+        const float * past, const int64_t past_s1, const int64_t past_s2,
+        const float * __restrict__ xin, const int64_t xin_s1, const int64_t xin_s2,
+        const float * __restrict__ w,   const int64_t w_s1,
+        float * state_dst,  const int64_t state_s1,
+        float * __restrict__ out,       const int64_t out_s2,
+        const int64_t C) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t s = blockIdx.y;
+    if (c >= C) {
+        return;
+    }
+
+    const float * p = past + s * past_s2 + c * past_s1;
+    const float x0 = p[0];
+    const float x1 = p[1];
+    const float x2 = p[2];
+    const float x3 = xin[s * xin_s2 + c * xin_s1];
+
+    float * st = state_dst + s * state_s1 + c * 3;
+    st[0] = x1;
+    st[1] = x2;
+    st[2] = x3;
+
+    const float * wc = w + c * w_s1;
+    float sumf = x0 * wc[0] + x1 * wc[1] + x2 * wc[2] + x3 * wc[3];
+    out[s * out_s2 + c] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+}
+
+void ggml_cuda_op_ssm_conv_state_d4_t1(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * past, const ggml_tensor * xin, const ggml_tensor * w,
+        ggml_tensor * cell, ggml_tensor * out, bool apply_silu) {
+    const int64_t C = xin->ne[1];
+    const int64_t S = xin->ne[2];
+    constexpr int threads = 256;
+    const dim3 blocks((C + threads - 1) / threads, S, 1);
+    auto launch = [&](auto silu_tag) {
+        ssm_conv_state_d4_t1_f32<decltype(silu_tag)::value><<<blocks, threads, 0, ctx.stream()>>>(
+            (const float *) past->data, past->nb[1] / sizeof(float), past->nb[2] / sizeof(float),
+            (const float *) xin->data,  xin->nb[1]  / sizeof(float), xin->nb[2]  / sizeof(float),
+            (const float *) w->data,    w->nb[1]    / sizeof(float),
+            (float *) cell->data,       cell->nb[1] / sizeof(float),
+            (float *) out->data,        out->nb[2]  / sizeof(float), C);
+    };
+    if (apply_silu) { launch(std::true_type{}); } else { launch(std::false_type{}); }
+}

@@ -1090,10 +1090,12 @@ void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
 
     const bool do_vec = (ncols % 4 == 0);
     block_q8_1 * q8_1_d = nullptr;
+    int q8_slot = 0;
     const int64_t total_ne = (int64_t) ncols * nrows;
     if (do_vec && (ncols % QK8_1 == 0) && (ncols % MATRIX_ROW_PADDING == 0) && nrows <= 8) {
         const size_t q8_nbytes = (size_t) (total_ne / QK8_1) * sizeof(block_q8_1);
-        q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream);
+        q8_slot = ctx.pick_q8_1_cache_slot(mul_node->data);
+        q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream, q8_slot);
     }
 
     if (ncols < 1024) {
@@ -1115,7 +1117,7 @@ void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
     }
 
     if (q8_1_d != nullptr) {
-        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no];
+        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];
         cache.src_data        = mul_node->data;
         cache.src_nbytes      = ggml_nbytes(mul_node);
         cache.src_type        = mul_node->type;
@@ -1130,6 +1132,7 @@ void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
         cache.flat_ne         = total_ne;
         cache.valid           = true;
         cache.populated_in_op = true;
+        ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
     }
 }
 
@@ -1274,10 +1277,12 @@ void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
 
     const bool do_vec = (ncols % 4 == 0);
     block_q8_1 * q8_1_d = nullptr;
+    int q8_slot = 0;
     const int64_t total_ne = (int64_t) ncols * nrows;
     if (do_vec && (ncols % QK8_1 == 0) && (total_ne % MATRIX_ROW_PADDING == 0) && dst->ne[2] * dst->ne[3] <= 8) {
         const size_t q8_nbytes = (size_t) (total_ne / QK8_1) * sizeof(block_q8_1);
-        q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream);
+        q8_slot = ctx.pick_q8_1_cache_slot(dst->data);
+        q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream, q8_slot);
     }
 
     if (ncols <= 256) {
@@ -1303,7 +1308,7 @@ void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
     }
 
     if (q8_1_d != nullptr) {
-        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no];
+        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];
         cache.src_data        = dst->data;
         cache.src_nbytes      = ggml_nbytes(dst);
         cache.src_type        = dst->type;
@@ -1318,6 +1323,7 @@ void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
         cache.flat_ne         = total_ne;
         cache.valid           = true;
         cache.populated_in_op = true;
+        ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
     }
 }
 
