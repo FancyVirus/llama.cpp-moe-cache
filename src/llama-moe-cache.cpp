@@ -367,6 +367,7 @@ struct llama_moe_cache::impl {
         // Zero-graph-flip shadow-logit async refresh bank: [n_expert, n_sg] F32 on device
         ggml_tensor * sg_logits_bank = nullptr;
         std::vector<float> sg_logits_host;
+        float * sg_logits_ptr = nullptr; // points into pinned sg_ctrl_pinned when available, else sg_logits_host.data()
         std::vector<int32_t> sg_layers;
     };
 
@@ -382,6 +383,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * pred_ids = nullptr;   // i31: [k_la, n_tokens] predicted experts for layer il + 1
         ggml_tensor * route_bias = nullptr; // [n_expert] F32 GPU tensor for Deterministic Cache-Aware Routing
         std::vector<float> route_bias_host;
+        float * route_bias_ptr = nullptr;   // points into pinned sg_ctrl_pinned when available, else route_bias_host.data()
         ggml_tensor * weights_src = nullptr; // [1, n_used, n_tokens] router weights for weight-aware dynamic skip
         ggml_tensor * renorm_dev  = nullptr; // [1, 1, 8] F32 GPU tensor for surviving-weight renormalization
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
@@ -636,6 +638,12 @@ struct llama_moe_cache::impl {
         std::vector<size_t> offs; // per bank ip
     };
     std::vector<sg_staged> sg_pend;
+    size_t                 sg_commit_pos = 0;
+    const size_t           sg_commit_max = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_COMMIT_MAX");
+        return v && *v ? (size_t) std::max(1, atoi(v)) : (size_t) 4;
+    }();
+    ggml_backend_buffer_ptr sg_ctrl_pinned;
     std::vector<std::vector<int32_t>> sg_hits;
     std::vector<uint8_t>   sg_stage_buf;
     uint8_t *              sg_stage_ptr = nullptr; // points to pinned dstages[0]->base when available, else sg_stage_buf.data()
@@ -1608,7 +1616,11 @@ struct llama_moe_cache::impl {
 
         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
 
-        ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
+        ggml_backend_buffer_type_t buft_host = (!devices.empty() && devices[0].backend != nullptr)
+            ? ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend)) : nullptr;
+        if (buft_host == nullptr) {
+            buft_host = ggml_backend_cpu_buffer_type();
+        }
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -1747,15 +1759,47 @@ struct llama_moe_cache::impl {
                 ggml_backend_tensor_set(dst, &v, 0, sizeof(v));
             }
 
-            for (group & g : groups) {
+            // Pin sg_logits_host and route_bias_host in one small host-pinned buffer so D2H/H2D never forces a sync CUDA drain
+            size_t ctrl_bytes = 0;
+            auto pad64 = [](size_t n) { return (n + 63) & ~size_t(63); };
+            for (const group & g : groups) {
+                if (!g.sg_logits_host.empty()) { ctrl_bytes += pad64(g.sg_logits_host.size() * sizeof(float)); }
                 for (int32_t il : g.layers) {
+                    if (!layers[il].route_bias_host.empty()) { ctrl_bytes += pad64(layers[il].route_bias_host.size() * sizeof(float)); }
+                }
+            }
+            if (ctrl_bytes > 0) {
+                sg_ctrl_pinned.reset(ggml_backend_buft_alloc_buffer(buft_host, ctrl_bytes));
+            }
+            uint8_t * ctrl_base = sg_ctrl_pinned ? (uint8_t *) ggml_backend_buffer_get_base(sg_ctrl_pinned.get()) : nullptr;
+            size_t ctrl_off = 0;
+            for (group & g : groups) {
+                if (!g.sg_logits_host.empty()) {
+                    if (ctrl_base) {
+                        g.sg_logits_ptr = (float *) (ctrl_base + ctrl_off);
+                        std::memcpy(g.sg_logits_ptr, g.sg_logits_host.data(), g.sg_logits_host.size() * sizeof(float));
+                        ctrl_off += pad64(g.sg_logits_host.size() * sizeof(float));
+                    } else {
+                        g.sg_logits_ptr = g.sg_logits_host.data();
+                    }
+                }
+                for (int32_t il : g.layers) {
+                    if (!layers[il].route_bias_host.empty()) {
+                        if (ctrl_base) {
+                            layers[il].route_bias_ptr = (float *) (ctrl_base + ctrl_off);
+                            std::memcpy(layers[il].route_bias_ptr, layers[il].route_bias_host.data(), layers[il].route_bias_host.size() * sizeof(float));
+                            ctrl_off += pad64(layers[il].route_bias_host.size() * sizeof(float));
+                        } else {
+                            layers[il].route_bias_ptr = layers[il].route_bias_host.data();
+                        }
+                    }
                     if (layers[il].slot_map != nullptr) {
                         int32_t * slots = (int32_t *) layers[il].slot_map->data;
                         std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
                         g.lru.slot_map[il] = slots;
                     }
                     if (layers[il].route_bias != nullptr) {
-                        ggml_backend_tensor_set(layers[il].route_bias, layers[il].route_bias_host.data(), 0, ggml_nbytes(layers[il].route_bias));
+                        ggml_backend_tensor_set(layers[il].route_bias, layers[il].route_bias_ptr, 0, ggml_nbytes(layers[il].route_bias));
                     }
                     if (layers[il].slot_map_dev != nullptr && layers[il].slot_map != nullptr) {
                         ggml_backend_tensor_set(layers[il].slot_map_dev, layers[il].slot_map->data, 0, ggml_nbytes(layers[il].slot_map_dev));
@@ -1900,16 +1944,17 @@ struct llama_moe_cache::impl {
         const bool sg = l.slot_map_dev != nullptr;
         const float hi = sg ? 0.0f : (1.0f + route_bias_alpha);
         const float lo = sg ? -1.0f : 1.0f;
+        float * rb = l.route_bias_ptr ? l.route_bias_ptr : l.route_bias_host.data();
         bool changed = false;
         for (size_t e = 0; e < ne; ++e) {
             const float v = slots[e] < g.n_slots ? hi : lo;
-            if (l.route_bias_host[e] != v) {
-                l.route_bias_host[e] = v;
+            if (rb[e] != v) {
+                rb[e] = v;
                 changed = true;
             }
         }
         if (changed) {
-            ggml_backend_tensor_set_async(backend(il), l.route_bias, l.route_bias_host.data(), 0, ggml_nbytes(l.route_bias));
+            ggml_backend_tensor_set_async(backend(il), l.route_bias, rb, 0, ggml_nbytes(l.route_bias));
         }
         if (sg) {
             // Always flush slot_map_dev (2 KiB) so re-admitted experts with changed slot indices never read stale slots
@@ -3081,29 +3126,34 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             }
             pimpl->sg_stage_done.reset();
             pimpl->sg_pend.clear();
+            pimpl->sg_commit_pos = 0;
         }
         pimpl->sg_d2h_mode    = 0;
         pimpl->sg_decode_step = 0;
         pimpl->sg_refresh_mode = (n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
     } else if (pimpl->sg_async_refresh) {
-        // Hybrid step==1 unbiased full seed (fixes token-1 stale VRAM), then zero-graph-flip async refresh for step >= 2
+        // Edge-only step==1 seed (preserves 28/29 hard quiz without evicting prompt-warmed middle layers on code),
+        // then zero-graph-flip paced async refresh for step >= 2
         pimpl->sg_decode_step += n_tokens;
-        if (pimpl->sg_decode_step == 1 && pimpl->sg_refresh_n > 0) {
-            pimpl->sg_refresh_mode = 2;
+        if (pimpl->sg_decode_step == 1 && (pimpl->sg_refresh_edge_n > 0 || pimpl->sg_refresh_n > 0)) {
+            pimpl->sg_refresh_mode = 1;
             return pimpl->sg_refresh_mode != prev;
         }
         pimpl->sg_refresh_mode = 0;
 
-        // 1. Commit any background-staged misses into VRAM + update slot_map_dev & route_bias in-place
+        // 1. Paced commit of background-staged misses into VRAM (<= sg_commit_max experts/step to avoid PCIe Gen3 x4 stalls)
         if (pimpl->sg_stage_done && pimpl->sg_stage_done->load(std::memory_order_acquire)) {
             std::vector<moe_cache_lru::fill> fills, cpu;
             size_t n_hit = 0;
             std::vector<bool> group_touched(pimpl->groups.size(), false);
-            for (size_t idx = 0; idx < pimpl->sg_pend.size(); ) {
+            size_t idx = pimpl->sg_commit_pos;
+            size_t committed = 0;
+            while (idx < pimpl->sg_pend.size() && committed < pimpl->sg_commit_max) {
                 const int32_t il = pimpl->sg_pend[idx].il;
                 size_t j = idx;
                 std::vector<int32_t> plan_ids;
-                while (j < pimpl->sg_pend.size() && pimpl->sg_pend[j].il == il) {
+                while (j < pimpl->sg_pend.size() && pimpl->sg_pend[j].il == il &&
+                       (committed + (j - idx) < pimpl->sg_commit_max || j == idx)) {
                     plan_ids.push_back(pimpl->sg_pend[j].e);
                     ++j;
                 }
@@ -3137,6 +3187,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                     }
                     group_touched[l.ig] = true;
                 }
+                committed += (j - idx);
                 idx = j;
             }
             for (size_t ig = 0; ig < pimpl->groups.size(); ++ig) {
@@ -3146,8 +3197,12 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                     }
                 }
             }
-            pimpl->sg_pend.clear();
-            pimpl->sg_stage_done.reset();
+            pimpl->sg_commit_pos = idx;
+            if (pimpl->sg_commit_pos >= pimpl->sg_pend.size()) {
+                pimpl->sg_pend.clear();
+                pimpl->sg_stage_done.reset();
+                pimpl->sg_commit_pos = 0;
+            }
         } else if (pimpl->sg_d2h_mode != 0 && !pimpl->sg_stage_done) {
             // 2. Process completed async D2H logits, cap misses per layer, stage into pinned dstages[0] (<= 32 MiB)
             const int32_t mode = pimpl->sg_d2h_mode;
@@ -3182,8 +3237,8 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                         const int32_t il = g.sg_layers[s];
                         const bool is_edge = sg_is_edge_tier_layer(il, n_layers);
                         if ((pass == 0) != is_edge) { continue; }
-                        const int32_t max_per_layer = is_edge ? 4 : 2;
-                        const float * row = g.sg_logits_host.data() + s * (size_t) n_exp;
+                        const int32_t max_per_layer = is_edge ? 4 : 1;
+                        const float * row = (g.sg_logits_ptr ? g.sg_logits_ptr : g.sg_logits_host.data()) + s * (size_t) n_exp;
                         const int32_t * slots = (const int32_t *) pimpl->layers[il].slot_map->data;
                         top_idx.resize(n_exp);
                         for (int32_t i = 0; i < n_exp; ++i) { top_idx[i] = i; }
@@ -3273,7 +3328,7 @@ void llama_moe_cache::end_decode_step(int64_t n_tokens) {
     for (auto & g : pimpl->groups) {
         if (g.sg_logits_bank != nullptr) {
             ggml_backend_tensor_get_async(pimpl->devices[g.id].backend, g.sg_logits_bank,
-                g.sg_logits_host.data(), 0, ggml_nbytes(g.sg_logits_bank));
+                g.sg_logits_ptr ? g.sg_logits_ptr : g.sg_logits_host.data(), 0, ggml_nbytes(g.sg_logits_bank));
         }
     }
 }
