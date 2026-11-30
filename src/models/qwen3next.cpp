@@ -148,9 +148,30 @@ llama_model_qwen3next::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    auto parse_layer_mask = [&](const char * env_name) {
+        std::vector<uint8_t> m(n_layer, 0);
+        if (const char * v = getenv(env_name); v && *v) {
+            const char * p = v;
+            while (*p) {
+                char * end = nullptr;
+                long idx = strtol(p, &end, 10);
+                if (end == p) { break; }
+                if (idx >= 0 && idx < n_layer) { m[(size_t) idx] = 1; }
+                p = (*end == ',') ? end + 1 : end;
+            }
+        }
+        return m;
+    };
+    static const std::vector<uint8_t> skip_layers = parse_layer_mask("LLAMA_QWEN3NEXT_SKIP_LAYERS");
+    static const std::vector<uint8_t> skip_ffn    = parse_layer_mask("LLAMA_QWEN3NEXT_SKIP_FFN");
+
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
+
+        if (il < (int) skip_layers.size() && skip_layers[il]) {
+            continue;
+        }
 
         ggml_tensor * inpSA = inpL;
 
@@ -177,20 +198,22 @@ llama_model_qwen3next::graph::graph(const llm_graph_params & params) :
         cur = ggml_add(ctx0, cur, inpSA);
         cb(cur, "attn_residual", il);
 
-        // Save the tensor before post-attention norm for residual connection
-        ggml_tensor * ffn_residual = cur;
+        if (!(il < (int) skip_ffn.size() && skip_ffn[il])) {
+            // Save the tensor before post-attention norm for residual connection
+            ggml_tensor * ffn_residual = cur;
 
-        // Post-attention norm
-        ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
-        cb(attn_post_norm, "attn_post_norm", il);
+            // Post-attention norm
+            ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+            cb(attn_post_norm, "attn_post_norm", il);
 
-        // FFN layer (MoE or dense) - without residual connection
-        cur = build_layer_ffn(attn_post_norm, il);
-        cb(cur, "ffn_out", il);
+            // FFN layer (MoE or dense) - without residual connection
+            cur = build_layer_ffn(attn_post_norm, il);
+            cb(cur, "ffn_out", il);
 
-        // Residual connection for FFN - add to the tensor from before post_attention_layernorm
-        cur = ggml_add(ctx0, cur, ffn_residual);
-        cb(cur, "post_moe", il);
+            // Residual connection for FFN - add to the tensor from before post_attention_layernorm
+            cur = ggml_add(ctx0, cur, ffn_residual);
+            cb(cur, "post_moe", il);
+        }
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);

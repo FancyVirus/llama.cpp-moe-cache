@@ -1249,8 +1249,27 @@ struct llama_moe_cache::impl {
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
         // looped architectures give their extra passes their own layer entries that point at the same expert tensors:
         // cache each physical layer once (build_lookup maps the passes back to it)
+        auto is_skipped_ffn = [&](size_t il) {
+            for (const char * env_name : { "LLAMA_QWEN3NEXT_SKIP_LAYERS", "LLAMA_QWEN3NEXT_SKIP_FFN" }) {
+                if (const char * v = getenv(env_name); v && *v) {
+                    const char * p = v;
+                    while (*p) {
+                        char * end = nullptr;
+                        long idx = strtol(p, &end, 10);
+                        if (end == p) { break; }
+                        if (idx == (long) il) { return true; }
+                        p = (*end == ',') ? end + 1 : end;
+                    }
+                }
+            }
+            return false;
+        };
+
         std::unordered_map<const ggml_tensor *, size_t> seen_experts;
         for (size_t il = 0; il < model.layers.size(); ++il) {
+            if (is_skipped_ffn(il)) {
+                continue;
+            }
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
