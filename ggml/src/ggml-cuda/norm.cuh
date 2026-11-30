@@ -48,6 +48,15 @@ void ggml_cuda_op_scalar_sigmoid_mul_add_fused(ggml_backend_cuda_context & ctx,
                                                const ggml_tensor *         add_src,
                                                ggml_tensor *               dst);
 
+// Fused scalar dot-product + sigmoid-gate + mul [+ add]:
+// dst[row, j] = x_src[row, j] * sigmoid(dot(w_src, x_in[row])) [+ add_src[row, j]].
+void ggml_cuda_op_scalar_mm_sigmoid_mul_add_fused(ggml_backend_cuda_context & ctx,
+                                                  const ggml_tensor *         w_src,
+                                                  const ggml_tensor *         x_in,
+                                                  const ggml_tensor *         x_src,
+                                                  const ggml_tensor *         add_src,
+                                                  ggml_tensor *               dst);
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
