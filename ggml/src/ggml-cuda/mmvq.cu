@@ -1644,46 +1644,44 @@ void ggml_cuda_mul_mat_vec_q(
     char * src1_q8_1_ptr = nullptr;
     {
         auto & cache = ctx.q8_1_cache[ctx.curr_stream_no];
-        const bool hit = cache.valid &&
-                         cache.buf != nullptr &&
-                         cache.buf_size >= q8_1_nbytes &&
-                         cache.src_data == src1->data &&
-                         cache.src_type == src1->type &&
-                         cache.ne10 == ne10 && cache.ne11 == ne11 &&
-                         cache.ne12 == ne12 && cache.ne13 == ne13 &&
-                         cache.s11 == s11_src && cache.s12 == s12_src && cache.s13 == s13_src &&
-                         cache.ne10_padded == ne10_padded;
-        if (hit) {
+        const bool exact_hit = cache.valid &&
+                               cache.buf != nullptr &&
+                               cache.buf_size >= q8_1_nbytes &&
+                               cache.src_data == src1->data &&
+                               cache.src_type == src1->type &&
+                               cache.ne10 == ne10 && cache.ne11 == ne11 &&
+                               cache.ne12 == ne12 && cache.ne13 == ne13 &&
+                               cache.s11 == s11_src && cache.s12 == s12_src && cache.s13 == s13_src &&
+                               cache.ne10_padded == ne10_padded;
+        const bool flat_hit  = !exact_hit && cache.valid &&
+                               cache.buf != nullptr &&
+                               cache.buf_size >= q8_1_nbytes &&
+                               cache.src_data == src1->data &&
+                               cache.src_type == src1->type &&
+                               cache.flat_ne > 0 &&
+                               cache.flat_ne == ne10 * ne11 * ne12 * ne13 &&
+                               ne10 == ne10_padded && ggml_is_contiguous(src1);
+        if (exact_hit || flat_hit) {
             src1_q8_1_ptr = (char *) cache.buf;
         } else {
-            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-            const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
-                                   (cap_status != cudaStreamCaptureStatusNone);
-            const size_t min_alloc = q8_1_nbytes > (1u << 20) ? q8_1_nbytes : (size_t)(1u << 20);
-            if (!capturing && cache.buf_size < q8_1_nbytes && q8_1_nbytes <= (16u << 20)) {
-                if (cache.buf != nullptr) {
-                    CUDA_CHECK(cudaFree(cache.buf));
-                    cache.buf      = nullptr;
-                    cache.buf_size = 0;
-                }
-                CUDA_CHECK(cudaMalloc(&cache.buf, min_alloc));
-                cache.buf_size = min_alloc;
-            }
-            if (cache.buf != nullptr && cache.buf_size >= q8_1_nbytes && ggml_is_contiguous(src1)) {
-                src1_q8_1_ptr = (char *) cache.buf;
+            void * cbuf = ggml_is_contiguous(src1) ? ctx.ensure_q8_1_cache_buf(q8_1_nbytes, stream) : nullptr;
+            if (cbuf != nullptr) {
+                src1_q8_1_ptr = (char *) cbuf;
                 quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_ptr, ne10, s11_src, s12_src, s13_src, ne10_padded, ne11, ne12, ne13, stream);
-                cache.src_data    = src1->data;
-                cache.src_nbytes  = ggml_nbytes(src1);
-                cache.src_type    = src1->type;
-                cache.ne10        = ne10;
-                cache.ne11        = ne11;
-                cache.ne12        = ne12;
-                cache.ne13        = ne13;
-                cache.s11         = s11_src;
-                cache.s12         = s12_src;
-                cache.s13         = s13_src;
-                cache.ne10_padded = ne10_padded;
-                cache.valid       = true;
+                cache.src_data        = src1->data;
+                cache.src_nbytes      = ggml_nbytes(src1);
+                cache.src_type        = src1->type;
+                cache.ne10            = ne10;
+                cache.ne11            = ne11;
+                cache.ne12            = ne12;
+                cache.ne13            = ne13;
+                cache.s11             = s11_src;
+                cache.s12             = s12_src;
+                cache.s13             = s13_src;
+                cache.ne10_padded     = ne10_padded;
+                cache.flat_ne         = (ne10 == ne10_padded) ? (ne10 * ne11 * ne12 * ne13) : 0;
+                cache.valid           = true;
+                cache.populated_in_op = false;
             } else {
                 src1_q8_1_pool.alloc(ctx.pool(), q8_1_nbytes);
                 src1_q8_1_ptr = src1_q8_1_pool.get();

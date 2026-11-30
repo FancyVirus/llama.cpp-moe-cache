@@ -3432,6 +3432,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 prev_i = i;
+                cuda_ctx->in_concurrent_event = is_concurrent_event_active;
 
                 if (ggml_cuda_is_view_or_noop(node)) {
                     continue;
@@ -3450,8 +3451,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
-                    for (int j = i; j <= i + nodes_to_skip; ++j) {
-                        cuda_ctx->invalidate_q8_1_on_write(cgraph->nodes[j]);
+                    auto & q8c = cuda_ctx->q8_1_cache[cuda_ctx->curr_stream_no];
+                    if (q8c.populated_in_op) {
+                        q8c.populated_in_op = false;
+                    } else {
+                        for (int j = i; j <= i + nodes_to_skip; ++j) {
+                            cuda_ctx->invalidate_q8_1_on_write(cgraph->nodes[j]);
+                        }
                     }
                     i += nodes_to_skip;
                     continue;
