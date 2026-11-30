@@ -2465,6 +2465,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(logits, "ffn_moe_logits_biased", il);
     }
 
+    if (moe_cache != nullptr && n_tokens == 1 && moe_cache->is_supergraph(il)) {
+        if (ggml_tensor * dst = moe_cache->sg_logits_dst(il); dst != nullptr && dst->ne[0] == n_expert) {
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, logits, dst));
+        }
+    }
+
     ggml_tensor * probs = nullptr;
     switch (gating_op) {
         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:

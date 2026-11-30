@@ -67,6 +67,9 @@ public:
     int64_t supergraph_max_tok() const;
     // Periodic decode working-set refresh: returns true if Super-Graph topology flipped (caller must rebuild graph)
     bool begin_decode_step(int64_t n_tokens, int64_t n_outputs);
+    // Zero-graph-flip shadow-logit async refresh: GPU destination for unbiased router logits + post-step async D2H
+    ggml_tensor * sg_logits_dst(int32_t il) const;
+    void end_decode_step(int64_t n_tokens);
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data

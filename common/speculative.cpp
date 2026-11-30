@@ -2935,7 +2935,11 @@ static common_ngram_map get_common_ngram_map(
 static std::unique_ptr<common_speculative_impl_ngram_cache> create_state_ngram_cache(
         const common_speculative_config & config,
         uint32_t n_seq) {
-    uint16_t n_draft = 8; // TODO get from config?
+    static const uint16_t n_draft = [] {
+        const char * v = getenv("LLAMA_SPEC_NGRAM_CACHE_NDRAFT");
+        const int n = (v && *v) ? atoi(v) : 8;
+        return (uint16_t) std::max(1, std::min(16, n));
+    }();
 
     return std::make_unique<common_speculative_impl_ngram_cache>(config.params, n_seq, n_draft);
 }

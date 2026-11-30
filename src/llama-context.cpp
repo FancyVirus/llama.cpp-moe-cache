@@ -1964,6 +1964,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (moe_cache) {
+        moe_cache->end_decode_step(ubatch.n_tokens);
+    }
+
     ret = GGML_STATUS_SUCCESS;
 
     return res;
