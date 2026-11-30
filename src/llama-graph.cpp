@@ -1890,10 +1890,18 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         if (n_head < tail_start) {
             const int64_t ne0 = w->ne[0];
             const size_t  nb1 = w->nb[1];
-            ggml_tensor * l_head = ggml_mul_mat(ctx0, ggml_view_2d(ctx0, w, ne0, n_head, nb1, 0), cur_mm);
+            ggml_tensor * v_head = ggml_view_2d(ctx0, w, ne0, n_head, nb1, 0);
+            ggml_tensor * v_tail = n_tail > 0 ? ggml_view_2d(ctx0, w, ne0, n_tail, nb1, (size_t) tail_start * nb1) : nullptr;
+            if (v_tail) {
+                ggml_build_forward_expand(gf, v_head);
+                ggml_build_forward_expand(gf, v_tail);
+            }
+            ggml_tensor * l_head = ggml_mul_mat(ctx0, v_head, cur_mm);
             ggml_tensor * res = l_head;
-            if (n_tail > 0) {
-                ggml_tensor * l_tail = ggml_mul_mat(ctx0, ggml_view_2d(ctx0, w, ne0, n_tail, nb1, (size_t) tail_start * nb1), cur_mm);
+            if (v_tail) {
+                ggml_tensor * l_tail = ggml_mul_mat(ctx0, v_tail, cur_mm);
+                ggml_build_forward_expand(gf, l_head);
+                ggml_build_forward_expand(gf, l_tail);
                 res = ggml_concat(ctx0, l_head, l_tail, 0);
             }
             prec_policy.apply(res, w);
