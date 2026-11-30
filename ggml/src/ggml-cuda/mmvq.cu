@@ -291,10 +291,23 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
 
 // Host function: returns the max batch size for the current arch+type at runtime.
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
-    // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
+    // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID
+    // (opt-in LLAMA_CUDA_MMQ_FEW_ADA=1 lowers Ada threshold to 1 for mmq-few-supported types so n_tok=2..8 uses mmq-few).
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         cc = ggml_cuda_highest_compiled_arch(cc);
-        if (cc == GGML_CUDA_CC_PASCAL || cc == GGML_CUDA_CC_VOLTA || cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+        if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+            static const bool mmq_few_ada = [] {
+                const char * v = getenv("LLAMA_CUDA_MMQ_FEW_ADA");
+                return v && atoi(v) != 0;
+            }();
+            if (mmq_few_ada && (type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+                                type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                                type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ3_S)) {
+                return 1;
+            }
+            return MMVQ_MAX_BATCH_SIZE;
+        }
+        if (cc == GGML_CUDA_CC_PASCAL || cc == GGML_CUDA_CC_VOLTA) {
             return MMVQ_MAX_BATCH_SIZE;
         }
         if (cc >= GGML_CUDA_CC_TURING) {
@@ -479,9 +492,6 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC) {
-        if (ncols_dst == 1 && small_k) {
-            return 1;
-        }
         switch (ncols_dst) {
             case 1:
             case 2:
@@ -648,7 +658,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         switch (ncols_dst) {
             case 1:
                 if (small_k) {
-                    return nwarps == 1 ? 2 : nwarps;
+                    return nwarps;
                 }
                 if (table_id == MMVQ_PARAMETERS_GB10) {
                     return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
@@ -670,7 +680,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         switch (ncols_dst) {
             case 1:
                 if (small_k) {
-                    return nwarps == 1 ? 2 : nwarps;
+                    return nwarps;
                 }
                 // One row per warp (more rows per block, more loads in flight) for these types, measured on Jetson Orin Nano.
                 switch (type) {
@@ -761,7 +771,19 @@ static __global__ void mul_mat_vec_q(
     uint32_t sample_dst;
 
     ggml_cuda_pdl_sync();
-    channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
+    if (!shared_expert && ncols_dst == 1 && ids) {
+        const int32_t id_signed = ids[channel_dst];
+        if (id_signed < 0) {
+            if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block &&
+                (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+                dst[blockIdx.z * stride_sample_dst + channel_dst * stride_channel_dst + row0 + threadIdx.x] = 0.0f;
+            }
+            return;
+        }
+        channel_x = (uint32_t) id_signed;
+    } else {
+        channel_x = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
+    }
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
 
@@ -1079,7 +1101,18 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     ggml_cuda_pdl_sync();
-    const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    uint32_t channel_x = 0;
+    if (!shared_expert) {
+        const int32_t id_signed = ids[channel_dst + token_idx * ids_stride];
+        if (id_signed < 0) {
+            ggml_cuda_pdl_lc();
+            if (threadIdx.x < c_rows_per_block && (uint32_t)(row0 + threadIdx.x) < stride_col_dst) {
+                dst[channel_dst * stride_channel_dst + token_idx * stride_col_dst + row0 + threadIdx.x] = 0.0f;
+            }
+            return;
+        }
+        channel_x = (uint32_t) id_signed;
+    }
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
