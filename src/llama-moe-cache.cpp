@@ -3153,58 +3153,63 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             static size_t rr_offset = 0;
             const size_t rr_start = (mode == 2) ? (rr_offset += 12) : 0;
             const bool have_pinned = !pimpl->dstages.empty() && pimpl->dstages[0] != nullptr && pimpl->dstages[0]->base != nullptr;
-            const size_t stage_cap = have_pinned ? std::min<size_t>(32ULL << 20, pimpl->dstages[0]->cap) : (32ULL << 20);
+            const size_t stage_cap = have_pinned ? std::min<size_t>(64ULL << 20, pimpl->dstages[0]->cap) : (64ULL << 20);
             std::vector<std::pair<uint8_t *, llama_memory_range>> stage;
             size_t total_bytes = 0;
             pimpl->sg_pend.clear();
             pimpl->sg_hits.assign(n_layers, {});
             std::vector<int32_t> top_idx;
 
-            for (auto & g : pimpl->groups) {
-                if (g.sg_logits_bank == nullptr) { continue; }
-                ggml_backend_synchronize(pimpl->devices[g.id].backend);
-                const int32_t n_exp = (int32_t) g.ref[0]->ne[2];
-                const size_t n_sgl = g.sg_layers.size();
-                for (size_t s_i = 0; s_i < n_sgl; ++s_i) {
-                    const size_t s = (s_i + rr_start) % n_sgl;
-                    const int32_t il = g.sg_layers[s];
-                    const bool is_edge = sg_is_edge_tier_layer(il, n_layers);
-                    if (mode == 1 && !is_edge) { continue; }
-                    if (mode == 2 && sg_refresh_edge_only_enabled() && !is_edge) { continue; }
-                    const int32_t max_per_layer = is_edge ? (mode == 1 ? 4 : 2) : 1;
-                    const float * row = g.sg_logits_host.data() + s * (size_t) n_exp;
-                    const int32_t * slots = (const int32_t *) pimpl->layers[il].slot_map->data;
-                    top_idx.resize(n_exp);
-                    for (int32_t i = 0; i < n_exp; ++i) { top_idx[i] = i; }
-                    const int32_t k = std::min(is_edge ? k_top : std::min(k_top, 6), n_exp);
-                    std::partial_sort(top_idx.begin(), top_idx.begin() + k, top_idx.end(),
-                        [row](int32_t a, int32_t b) { return row[a] > row[b]; });
-                    int32_t added_layer = 0;
-                    for (int32_t i = 0; i < k; ++i) {
-                        const int32_t e = top_idx[i];
-                        if (slots[e] < g.n_slots) {
-                            pimpl->sg_hits[il].push_back(e);
-                            continue;
+            // Two-pass admission: edge layers (L0, L43..L47) FIRST so Group 3 is never starved by middle groups
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass == 1 && (mode == 1 || sg_refresh_edge_only_enabled())) { break; }
+                for (auto & g : pimpl->groups) {
+                    if (g.sg_logits_bank == nullptr) { continue; }
+                    if (pass == 0) {
+                        ggml_backend_synchronize(pimpl->devices[g.id].backend);
+                    }
+                    const int32_t n_exp = (int32_t) g.ref[0]->ne[2];
+                    const size_t n_sgl = g.sg_layers.size();
+                    for (size_t s_i = 0; s_i < n_sgl; ++s_i) {
+                        const size_t s = (s_i + rr_start) % n_sgl;
+                        const int32_t il = g.sg_layers[s];
+                        const bool is_edge = sg_is_edge_tier_layer(il, n_layers);
+                        if ((pass == 0) != is_edge) { continue; }
+                        const int32_t max_per_layer = is_edge ? 4 : 1;
+                        const float * row = g.sg_logits_host.data() + s * (size_t) n_exp;
+                        const int32_t * slots = (const int32_t *) pimpl->layers[il].slot_map->data;
+                        top_idx.resize(n_exp);
+                        for (int32_t i = 0; i < n_exp; ++i) { top_idx[i] = i; }
+                        const int32_t k = std::min(is_edge ? k_top : std::min(k_top, 6), n_exp);
+                        std::partial_sort(top_idx.begin(), top_idx.begin() + k, top_idx.end(),
+                            [row](int32_t a, int32_t b) { return row[a] > row[b]; });
+                        int32_t added_layer = 0;
+                        for (int32_t i = 0; i < k; ++i) {
+                            const int32_t e = top_idx[i];
+                            if (slots[e] < g.n_slots) {
+                                pimpl->sg_hits[il].push_back(e);
+                                continue;
+                            }
+                            if (added_layer >= max_per_layer) { continue; }
+                            auto & l = pimpl->layers[il];
+                            bool same_type = true;
+                            size_t exp_bytes = 0;
+                            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                if (g.banks[ip]->type != l.experts[ip]->type) { same_type = false; break; }
+                                exp_bytes += g.banks[ip]->nb[2];
+                            }
+                            if (!same_type || total_bytes + exp_bytes > stage_cap) { continue; }
+                            llama_moe_cache::impl::sg_staged item;
+                            item.il = il;
+                            item.e  = e;
+                            item.offs.resize(l.experts.size());
+                            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                item.offs[ip] = total_bytes;
+                                total_bytes += g.banks[ip]->nb[2];
+                            }
+                            pimpl->sg_pend.push_back(std::move(item));
+                            added_layer++;
                         }
-                        if (added_layer >= max_per_layer) { continue; }
-                        auto & l = pimpl->layers[il];
-                        bool same_type = true;
-                        size_t exp_bytes = 0;
-                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                            if (g.banks[ip]->type != l.experts[ip]->type) { same_type = false; break; }
-                            exp_bytes += g.banks[ip]->nb[2];
-                        }
-                        if (!same_type || total_bytes + exp_bytes > stage_cap) { continue; }
-                        llama_moe_cache::impl::sg_staged item;
-                        item.il = il;
-                        item.e  = e;
-                        item.offs.resize(l.experts.size());
-                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                            item.offs[ip] = total_bytes;
-                            total_bytes += g.banks[ip]->nb[2];
-                        }
-                        pimpl->sg_pend.push_back(std::move(item));
-                        added_layer++;
                     }
                 }
             }

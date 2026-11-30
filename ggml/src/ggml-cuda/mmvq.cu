@@ -492,9 +492,6 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC) {
-        if (ncols_dst == 1 && small_k) {
-            return 1;
-        }
         switch (ncols_dst) {
             case 1:
             case 2:
@@ -661,7 +658,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         switch (ncols_dst) {
             case 1:
                 if (small_k) {
-                    return nwarps == 1 ? 2 : nwarps;
+                    return nwarps;
                 }
                 if (table_id == MMVQ_PARAMETERS_GB10) {
                     return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
@@ -683,7 +680,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         switch (ncols_dst) {
             case 1:
                 if (small_k) {
-                    return nwarps == 1 ? 2 : nwarps;
+                    return nwarps;
                 }
                 // One row per warp (more rows per block, more loads in flight) for these types, measured on Jetson Orin Nano.
                 switch (type) {
