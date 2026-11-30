@@ -283,3 +283,89 @@ void ggml_cuda_op_ssm_conv_state_d4(
     };
     if (apply_silu) { dispatch_nt(std::true_type{}); } else { dispatch_nt(std::false_type{}); }
 }
+
+// Fused replay GET_ROWS(hist, win_cols) + CONCAT(dim=1) + CPY(tail->hist_dst) + CONT(TRANSPOSE) + SSM_CONV(d_conv=4) [+ SILU]
+// NOTE: hist and hist_dst may alias identically (in-place conv state); omit __restrict__ on both.
+template <bool apply_silu, int kNT>
+static __global__ void ssm_conv_state_replay_d4_f32(
+        const float * hist,     const int64_t hist_s1, const int64_t hist_s2,
+        const int32_t * __restrict__ win_cols, const int64_t win_s1,
+        const float * __restrict__ xin, const int64_t xin_s1, const int64_t xin_s2,
+        const float * __restrict__ w,   const int64_t w_s1,
+        float * hist_dst,       const int64_t dst_s1,  const int64_t dst_s2,
+        float * __restrict__ out,       const int64_t out_s1,  const int64_t out_s2,
+        const int64_t C, const int n_t_rt, const int n_dst_rt, const int shift_rt) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t s = blockIdx.y;
+    if (c >= C) {
+        return;
+    }
+
+    const int32_t * wc_idx = win_cols + s * win_s1;
+    const float * hs = hist + s * hist_s2 + c;
+    const float * x  = xin  + s * xin_s2  + c;
+    float * hd       = hist_dst + s * dst_s2 + c;
+    const float * wc = w + c * w_s1;
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    float * y = out + s * out_s2 + c;
+
+    if constexpr (kNT == 1) {
+        const float v0 = hs[wc_idx[0] * hist_s1];
+        const float v1 = hs[wc_idx[1] * hist_s1];
+        const float v2 = hs[wc_idx[2] * hist_s1];
+        const float v3 = x[0];
+
+        hd[0 * dst_s1] = v1;
+        hd[1 * dst_s1] = v2;
+        hd[2 * dst_s1] = v3;
+
+        const float sumf = v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3;
+        y[0] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+    } else {
+        float v[3 + 16];
+        v[0] = hs[wc_idx[0] * hist_s1];
+        v[1] = hs[wc_idx[1] * hist_s1];
+        v[2] = hs[wc_idx[2] * hist_s1];
+        for (int t = 0; t < n_t_rt; ++t) {
+            v[3 + t] = x[t * xin_s1];
+        }
+        for (int j = 0; j < n_dst_rt; ++j) {
+            hd[j * dst_s1] = v[shift_rt + j];
+        }
+        for (int t = 0; t < n_t_rt; ++t) {
+            const float sumf = v[t + 0] * w0 + v[t + 1] * w1 + v[t + 2] * w2 + v[t + 3] * w3;
+            y[t * out_s1] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        }
+    }
+}
+
+void ggml_cuda_op_ssm_conv_state_replay_d4(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * hist, const ggml_tensor * win_cols, const ggml_tensor * xin,
+        const ggml_tensor * w, ggml_tensor * hist_dst, ggml_tensor * out, int shift, bool apply_silu) {
+    const int64_t C     = xin->ne[0];
+    const int     n_t   = (int) xin->ne[1];
+    const int64_t S     = xin->ne[2];
+    const int     n_dst = (int) hist_dst->ne[1];
+    constexpr int threads = 256;
+    const dim3 blocks((C + threads - 1) / threads, S, 1);
+
+    auto launch = [&](auto silu_tag, auto nt_tag) {
+        ssm_conv_state_replay_d4_f32<decltype(silu_tag)::value, decltype(nt_tag)::value><<<blocks, threads, 0, ctx.stream()>>>(
+            (const float *) hist->data,        hist->nb[1]     / sizeof(float),   hist->nb[2]     / sizeof(float),
+            (const int32_t *) win_cols->data,  win_cols->nb[1] / sizeof(int32_t),
+            (const float *) xin->data,         xin->nb[1]      / sizeof(float),   xin->nb[2]      / sizeof(float),
+            (const float *) w->data,           w->nb[1]        / sizeof(float),
+            (float *) hist_dst->data,          hist_dst->nb[1] / sizeof(float),   hist_dst->nb[2] / sizeof(float),
+            (float *) out->data,               out->nb[1]      / sizeof(float),   out->nb[2]      / sizeof(float),
+            C, n_t, n_dst, shift);
+    };
+    const bool fast1 = (n_t == 1 && n_dst == 3 && shift == 1);
+    if (apply_silu) {
+        if (fast1) { launch(std::true_type{}, std::integral_constant<int, 1>{}); }
+        else       { launch(std::true_type{}, std::integral_constant<int, 0>{}); }
+    } else {
+        if (fast1) { launch(std::false_type{}, std::integral_constant<int, 1>{}); }
+        else       { launch(std::false_type{}, std::integral_constant<int, 0>{}); }
+    }
+}
