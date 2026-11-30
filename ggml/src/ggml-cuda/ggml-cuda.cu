@@ -1016,9 +1016,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
     }
     for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
-        if (q8_1_cache[j].buf != nullptr) {
-            CUDA_CHECK(cudaFree(q8_1_cache[j].buf));
-            q8_1_cache[j].buf = nullptr;
+        for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
+            if (q8_1_cache[j][k].buf != nullptr) {
+                CUDA_CHECK(cudaFree(q8_1_cache[j][k].buf));
+                q8_1_cache[j][k].buf = nullptr;
+            }
         }
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
@@ -3455,13 +3457,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
-                    auto & q8c = cuda_ctx->q8_1_cache[cuda_ctx->curr_stream_no];
-                    if (q8c.populated_in_op) {
-                        q8c.populated_in_op = false;
-                    } else {
-                        for (int j = i; j <= i + nodes_to_skip; ++j) {
-                            cuda_ctx->invalidate_q8_1_on_write(cgraph->nodes[j]);
-                        }
+                    for (int j = i; j <= i + nodes_to_skip; ++j) {
+                        cuda_ctx->invalidate_q8_1_on_write(cgraph->nodes[j]);
+                    }
+                    for (int k = 0; k < ggml_backend_cuda_context::Q8_1_CACHE_SLOTS; ++k) {
+                        cuda_ctx->q8_1_cache[cuda_ctx->curr_stream_no][k].populated_in_op = false;
                     }
                     i += nodes_to_skip;
                     continue;
@@ -3757,6 +3757,17 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
 
             GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
+
+            // Skip redundant fork/join when adjacent quantized MUL_MATs will fuse horizontally on stream 0
+            if (root_node_idx + 2 < cgraph->n_nodes &&
+                cgraph->nodes[root_node_idx + 1]->op == GGML_OP_MUL_MAT &&
+                cgraph->nodes[root_node_idx + 2]->op == GGML_OP_MUL_MAT &&
+                cgraph->nodes[root_node_idx + 1]->src[1] == root_node &&
+                cgraph->nodes[root_node_idx + 2]->src[1] == root_node &&
+                cgraph->nodes[root_node_idx + 1]->src[0]->type == cgraph->nodes[root_node_idx + 2]->src[0]->type &&
+                ggml_is_quantized(cgraph->nodes[root_node_idx + 1]->src[0]->type)) {
+                continue;
+            }
 
             //find the join point
             const ggml_tensor * join_node = nullptr;

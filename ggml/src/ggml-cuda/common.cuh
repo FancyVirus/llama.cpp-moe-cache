@@ -1551,11 +1551,30 @@ struct ggml_backend_cuda_context {
         bool         valid           = false;
         bool         populated_in_op = false; // prevents post-fusion self-invalidation
     };
-    q8_1_cache_entry q8_1_cache[GGML_CUDA_MAX_STREAMS];
+    static constexpr int Q8_1_CACHE_SLOTS = 2;
+    q8_1_cache_entry q8_1_cache[GGML_CUDA_MAX_STREAMS][Q8_1_CACHE_SLOTS];
+    int              q8_1_cache_mru[GGML_CUDA_MAX_STREAMS] = {};
     bool in_concurrent_event = false;
 
-    void * ensure_q8_1_cache_buf(size_t needed, cudaStream_t stream) {
-        auto & cache = q8_1_cache[curr_stream_no];
+    int pick_q8_1_cache_slot(const void * src_data = nullptr) const {
+        const auto & slots = q8_1_cache[curr_stream_no];
+        if (src_data != nullptr) {
+            for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
+                if (slots[k].valid && slots[k].src_data == src_data) {
+                    return k;
+                }
+            }
+        }
+        for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
+            if (!slots[k].valid) {
+                return k;
+            }
+        }
+        return 1 - q8_1_cache_mru[curr_stream_no];
+    }
+
+    void * ensure_q8_1_cache_buf(size_t needed, cudaStream_t stream, int slot) {
+        auto & cache = q8_1_cache[curr_stream_no][slot];
         if (cache.buf != nullptr && cache.buf_size >= needed) {
             return cache.buf;
         }
@@ -1578,8 +1597,11 @@ struct ggml_backend_cuda_context {
 
     void invalidate_q8_1_all() {
         for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
-            q8_1_cache[s].valid           = false;
-            q8_1_cache[s].populated_in_op = false;
+            for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
+                q8_1_cache[s][k].valid           = false;
+                q8_1_cache[s][k].populated_in_op = false;
+            }
+            q8_1_cache_mru[s] = 0;
         }
     }
 
@@ -1587,21 +1609,23 @@ struct ggml_backend_cuda_context {
         if (!dst || !dst->data) {
             return;
         }
-        auto & e = q8_1_cache[curr_stream_no];
-        if (!e.valid) {
-            return;
-        }
-        if (dst->view_src != nullptr || !ggml_is_contiguous(dst)) {
-            // Conservative: views or strided writes may span beyond ggml_nbytes(dst).
-            e.valid = false;
-            return;
-        }
+        const bool conservative = (dst->view_src != nullptr || !ggml_is_contiguous(dst));
         const uintptr_t d0 = (uintptr_t) dst->data;
         const uintptr_t d1 = d0 + ggml_nbytes(dst);
-        const uintptr_t s0 = (uintptr_t) e.src_data;
-        const uintptr_t s1 = s0 + e.src_nbytes;
-        if (d0 < s1 && s0 < d1) {
-            e.valid = false;
+        for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
+            auto & e = q8_1_cache[curr_stream_no][k];
+            if (!e.valid || e.populated_in_op) {
+                continue;
+            }
+            if (conservative) {
+                e.valid = false;
+                continue;
+            }
+            const uintptr_t s0 = (uintptr_t) e.src_data;
+            const uintptr_t s1 = s0 + e.src_nbytes;
+            if (d0 < s1 && s0 < d1) {
+                e.valid = false;
+            }
         }
     }
 };
@@ -1618,6 +1642,13 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // Multi-output sibling MUL_MAT fusion
+    int                 multi_n = 0;
+    const ggml_tensor * multi_src0[3] = {};
+    ggml_tensor *       multi_dst[3]  = {};
+    // Fused MUL_MAT_ID(down_exps) + MOE_WEIGHTED_REDUCTION
+    const ggml_tensor * moe_weights = nullptr;
+    const ggml_tensor * moe_expert_scale = nullptr;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1638,6 +1669,10 @@ struct ggml_cuda_mm_fusion_args_device {
     float *      multi_dst[GGML_CUDA_MM_MULTI_MAX] = {};
     uint32_t     multi_nrows[GGML_CUDA_MM_MULTI_MAX] = {};
     uint32_t     multi_block_off[GGML_CUDA_MM_MULTI_MAX + 1] = {};
+    // Fused MUL_MAT_ID(down_exps) + MOE_WEIGHTED_REDUCTION (ncols_dst == 1, has_fusion)
+    const float * moe_weights = nullptr;
+    const float * moe_expert_scale = nullptr;
+    uint32_t      moe_n_experts = 0;
 };
 
 struct ggml_cuda_kernel_launch_params {

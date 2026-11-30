@@ -252,6 +252,11 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn(
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
 
+    // Expand sibling Q/K/V projections contiguously for horizontal multi-output MMVQ fusion
+    ggml_build_forward_expand(gf, Qcur_full);
+    ggml_build_forward_expand(gf, Kcur);
+    ggml_build_forward_expand(gf, Vcur);
+
     Qcur_full = ggml_reshape_4d(ctx0, Qcur_full, n_embd_head * 2, n_head, n_tokens, 1);
 
     // Split Q projection into query and gate
@@ -314,12 +319,14 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen3next::graph::build_qkvz
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
     if (model.layers[il].wqkv) {
-        // optimized path
+        // optimized path: expand sibling wqkv + wqkv_gate contiguously for horizontal multi-output MMVQ fusion
         ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input);
+        ggml_build_forward_expand(gf, qkv_mixed);
         qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
         cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
         ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
+        ggml_build_forward_expand(gf, z);
         cb(z, "z", il);
 
         return { qkv_mixed, z };

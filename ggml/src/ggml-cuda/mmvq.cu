@@ -725,9 +725,25 @@ static __global__ void mul_mat_vec_q(
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
-    const     int row0 = rows_per_cuda_block*blockIdx.x;
+    int           row0 = rows_per_cuda_block*blockIdx.x;
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
+
+    if constexpr (!has_fusion && ncols_dst == 1) {
+        if (fusion.multi_n > 1) {
+            int m = 0;
+#pragma unroll
+            for (int k = 1; k < ggml_cuda_mm_fusion_args_device::GGML_CUDA_MM_MULTI_MAX; ++k) {
+                if (k < fusion.multi_n && blockIdx.x >= fusion.multi_block_off[k]) {
+                    m = k;
+                }
+            }
+            vx             = fusion.multi_vx[m];
+            dst            = fusion.multi_dst[m];
+            stride_col_dst = fusion.multi_nrows[m];
+            row0           = rows_per_cuda_block * (blockIdx.x - fusion.multi_block_off[m]);
+        }
+    }
 
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
@@ -819,6 +835,37 @@ static __global__ void mul_mat_vec_q(
     float tmp[ncols_dst][rows_per_cuda_block] = {{0.0f}};
     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
+    if constexpr (has_fusion && ncols_dst == 1) {
+        if (fusion.moe_weights != nullptr) {
+            for (uint32_t e = 0; e < fusion.moe_n_experts; ++e) {
+                const int32_t id_signed = ids[e];
+                if (id_signed < 0) {
+                    continue; // pruned slot from Dynamic Top-K: warp-uniform skip, 0 loads, no NaN
+                }
+                const float w = (fusion.moe_expert_scale ? fusion.moe_expert_scale[e] : 1.0f) * fusion.moe_weights[e];
+                const uint32_t cx = (uint32_t) id_signed;
+                const uint32_t cy = fastmodulo(e, nchannels_y);
+                const block_q8_1 * y = ((const block_q8_1 *) vy) + cy * stride_channel_y;
+                const int kbx_offset = cx * stride_channel_x + row0 * stride_row_x;
+                float tmp_e[rows_per_cuda_block] = { 0.0f };
+                for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+                    const int kby = kbx * (qk / QK8_1);
+                    const int kqs = vdr * (tid % (qi / vdr));
+#pragma unroll
+                    for (int i = 0; i < rows_per_cuda_block; ++i) {
+                        tmp_e[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp[0][i] += tmp_e[i] * w;
+                }
+            }
+            goto mmvq_epilogue;
+        }
+    }
+
+    {
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
@@ -864,7 +911,9 @@ static __global__ void mul_mat_vec_q(
             }
         }
     }
+    }
 
+mmvq_epilogue:
     __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
     [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
 
@@ -1141,7 +1190,8 @@ static void mul_mat_vec_q_switch_fusion(
         const uint32_t ids_stride, cudaStream_t stream) {
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
+                            fusion.moe_weights != nullptr;
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -1178,7 +1228,8 @@ static void mul_mat_vec_q_moe_launch(
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
+                            fusion.moe_weights != nullptr;
 
     if (has_fusion) {
         ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
@@ -1310,10 +1361,22 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
                 constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
 
-                const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
-                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
+                ggml_cuda_mm_fusion_args_device fusion_launch = fusion;
+                std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
+                                                                      nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
+                if (fusion_launch.multi_n > 1) {
+                    const int nwarps = calc_nwarps(type, c_ncols_dst, table_id, c_small_k, c_halve_iters);
+                    const int rpb    = calc_rows_per_block(type, c_ncols_dst, table_id, c_small_k, nwarps);
+                    uint32_t total_blocks = 0;
+                    for (int k = 0; k < fusion_launch.multi_n; ++k) {
+                        fusion_launch.multi_block_off[k] = total_blocks;
+                        total_blocks += (fusion_launch.multi_nrows[k] + rpb - 1) / rpb;
+                    }
+                    fusion_launch.multi_block_off[fusion_launch.multi_n] = total_blocks;
+                    dims.first.x = total_blocks;
+                }
                 mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    vx, vy, ids, fusion_launch, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
                     stream);
@@ -1621,6 +1684,38 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+        if (fusion->multi_n > 1) {
+            GGML_ASSERT(!ids && dst->ne[1] == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1);
+            GGML_ASSERT(!fusion->gate && !fusion->x_bias && !fusion->gate_bias &&
+                        !fusion->x_scale && !fusion->gate_scale && !fusion->shared_up);
+            GGML_ASSERT(fusion->multi_n <= ggml_cuda_mm_fusion_args_device::GGML_CUDA_MM_MULTI_MAX);
+            fusion_local.multi_n = fusion->multi_n;
+            for (int k = 0; k < fusion->multi_n; ++k) {
+                const ggml_tensor * mk_src0 = fusion->multi_src0[k];
+                ggml_tensor *       mk_dst  = fusion->multi_dst[k];
+                GGML_ASSERT(mk_src0 && mk_dst);
+                GGML_ASSERT(mk_src0->type == src0->type && mk_src0->ne[0] == ne00 && mk_src0->nb[1] == nb01);
+                GGML_ASSERT(mk_src0->ne[2] == 1 && mk_src0->ne[3] == 1 && mk_dst->type == GGML_TYPE_F32);
+                GGML_ASSERT(mk_dst->ne[0] == mk_src0->ne[1] && mk_dst->ne[1] == 1 && mk_dst->ne[2] == 1 && mk_dst->ne[3] == 1);
+                fusion_local.multi_vx[k]    = mk_src0->data;
+                fusion_local.multi_dst[k]   = (float *) mk_dst->data;
+                fusion_local.multi_nrows[k] = (uint32_t) mk_src0->ne[1];
+            }
+        }
+        if (fusion->moe_weights) {
+            GGML_ASSERT(ids && !fusion->gate && !fusion->x_bias && !fusion->gate_bias &&
+                        !fusion->x_scale && !fusion->gate_scale && !fusion->shared_up);
+            GGML_ASSERT(ne1 == 1 && ne2 == 1 && ne3 == 1 && ne03 == 1 && ne13 == 1 && ne12 == 1);
+            GGML_ASSERT(fusion->moe_weights->type == GGML_TYPE_F32 && ggml_is_contiguous(fusion->moe_weights));
+            GGML_ASSERT(fusion->moe_weights->ne[0] == 1 && fusion->moe_weights->ne[1] == ids->ne[0] && fusion->moe_weights->ne[2] == 1);
+            fusion_local.moe_weights   = (const float *) fusion->moe_weights->data;
+            fusion_local.moe_n_experts = (uint32_t) fusion->moe_weights->ne[1];
+            if (fusion->moe_expert_scale) {
+                GGML_ASSERT(fusion->moe_expert_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(fusion->moe_expert_scale));
+                GGML_ASSERT(ggml_are_same_shape(fusion->moe_expert_scale, fusion->moe_weights));
+                fusion_local.moe_expert_scale = (const float *) fusion->moe_expert_scale->data;
+            }
+        }
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.
@@ -1643,29 +1738,39 @@ void ggml_cuda_mul_mat_vec_q(
     ggml_cuda_pool_alloc<char> src1_q8_1_pool;
     char * src1_q8_1_ptr = nullptr;
     {
-        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no];
-        const bool exact_hit = cache.valid &&
-                               cache.buf != nullptr &&
-                               cache.buf_size >= q8_1_nbytes &&
-                               cache.src_data == src1->data &&
-                               cache.src_type == src1->type &&
-                               cache.ne10 == ne10 && cache.ne11 == ne11 &&
-                               cache.ne12 == ne12 && cache.ne13 == ne13 &&
-                               cache.s11 == s11_src && cache.s12 == s12_src && cache.s13 == s13_src &&
-                               cache.ne10_padded == ne10_padded;
-        const bool flat_hit  = !exact_hit && cache.valid &&
-                               cache.buf != nullptr &&
-                               cache.buf_size >= q8_1_nbytes &&
-                               cache.src_data == src1->data &&
-                               cache.src_type == src1->type &&
-                               cache.flat_ne > 0 &&
-                               cache.flat_ne == ne10 * ne11 * ne12 * ne13 &&
-                               ne10 == ne10_padded && ggml_is_contiguous(src1);
-        if (exact_hit || flat_hit) {
-            src1_q8_1_ptr = (char *) cache.buf;
+        int hit_slot = -1;
+        for (int k = 0; k < ggml_backend_cuda_context::Q8_1_CACHE_SLOTS; ++k) {
+            const auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][k];
+            const bool exact_hit = cache.valid &&
+                                   cache.buf != nullptr &&
+                                   cache.buf_size >= q8_1_nbytes &&
+                                   cache.src_data == src1->data &&
+                                   cache.src_type == src1->type &&
+                                   cache.ne10 == ne10 && cache.ne11 == ne11 &&
+                                   cache.ne12 == ne12 && cache.ne13 == ne13 &&
+                                   cache.s11 == s11_src && cache.s12 == s12_src && cache.s13 == s13_src &&
+                                   cache.ne10_padded == ne10_padded;
+            const bool flat_hit  = !exact_hit && cache.valid &&
+                                   cache.buf != nullptr &&
+                                   cache.buf_size >= q8_1_nbytes &&
+                                   cache.src_data == src1->data &&
+                                   cache.src_type == src1->type &&
+                                   cache.flat_ne > 0 &&
+                                   cache.flat_ne == ne10 * ne11 * ne12 * ne13 &&
+                                   ne10 == ne10_padded && ggml_is_contiguous(src1);
+            if (exact_hit || flat_hit) {
+                hit_slot = k;
+                break;
+            }
+        }
+        if (hit_slot >= 0) {
+            ctx.q8_1_cache_mru[ctx.curr_stream_no] = hit_slot;
+            src1_q8_1_ptr = (char *) ctx.q8_1_cache[ctx.curr_stream_no][hit_slot].buf;
         } else {
-            void * cbuf = ggml_is_contiguous(src1) ? ctx.ensure_q8_1_cache_buf(q8_1_nbytes, stream) : nullptr;
+            const int slot = ctx.pick_q8_1_cache_slot(src1->data);
+            void * cbuf = ggml_is_contiguous(src1) ? ctx.ensure_q8_1_cache_buf(q8_1_nbytes, stream, slot) : nullptr;
             if (cbuf != nullptr) {
+                auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][slot];
                 src1_q8_1_ptr = (char *) cbuf;
                 quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_ptr, ne10, s11_src, s12_src, s13_src, ne10_padded, ne11, ne12, ne13, stream);
                 cache.src_data        = src1->data;
@@ -1682,6 +1787,7 @@ void ggml_cuda_mul_mat_vec_q(
                 cache.flat_ne         = (ne10 == ne10_padded) ? (ne10 * ne11 * ne12 * ne13) : 0;
                 cache.valid           = true;
                 cache.populated_in_op = false;
+                ctx.q8_1_cache_mru[ctx.curr_stream_no] = slot;
             } else {
                 src1_q8_1_pool.alloc(ctx.pool(), q8_1_nbytes);
                 src1_q8_1_ptr = src1_q8_1_pool.get();
