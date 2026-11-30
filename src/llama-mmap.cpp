@@ -33,6 +33,10 @@
     #include <windows.h>
     #include <psapi.h>
     #include <io.h>
+    #if defined(__has_include) && __has_include(<ioringapi.h>)
+        #include <ioringapi.h>
+        #define LLAMA_HAVE_IORING 1
+    #endif
 #endif
 
 #if defined(__APPLE__)
@@ -1245,8 +1249,129 @@ void llama_ranges_resident(const llama_memory_ranges & mr, std::vector<uint8_t> 
 #endif
 }
 
+#if defined(_WIN32) && defined(LLAMA_HAVE_IORING)
+struct llama_ioring_api {
+    using fn_create_t = HRESULT (WINAPI *)(IORING_VERSION, IORING_CREATE_FLAGS, UINT32, UINT32, HIORING *);
+    using fn_read_t   = HRESULT (WINAPI *)(HIORING, IORING_HANDLE_REF, IORING_BUFFER_REF, UINT32, UINT64, UINT_PTR, IORING_SQE_FLAGS);
+    using fn_submit_t = HRESULT (WINAPI *)(HIORING, UINT32, UINT32, UINT32 *);
+    using fn_pop_t    = HRESULT (WINAPI *)(HIORING, IORING_CQE *);
+    using fn_close_t  = HRESULT (WINAPI *)(HIORING);
+
+    fn_create_t create = nullptr;
+    fn_read_t   read   = nullptr;
+    fn_submit_t submit = nullptr;
+    fn_pop_t    pop    = nullptr;
+    fn_close_t  close  = nullptr;
+    bool        ok     = false;
+
+    llama_ioring_api() {
+        HMODULE m = GetModuleHandleW(L"kernelbase.dll");
+        if (!m) { m = LoadLibraryW(L"kernelbase.dll"); }
+        if (m) {
+            create = (fn_create_t) (void *) GetProcAddress(m, "CreateIoRing");
+            read   = (fn_read_t)   (void *) GetProcAddress(m, "BuildIoRingReadFile");
+            submit = (fn_submit_t) (void *) GetProcAddress(m, "SubmitIoRing");
+            pop    = (fn_pop_t)    (void *) GetProcAddress(m, "PopIoRingCompletion");
+            close  = (fn_close_t)  (void *) GetProcAddress(m, "CloseIoRing");
+            ok = create && read && submit && pop && close;
+        }
+    }
+};
+
+static const llama_ioring_api & llama_get_ioring_api() {
+    static const llama_ioring_api api;
+    return api;
+}
+
+static HIORING llama_get_tls_ioring() {
+    const auto & api = llama_get_ioring_api();
+    if (!api.ok) { return nullptr; }
+    struct tls_ring {
+        HIORING h = nullptr;
+        ~tls_ring() { if (h) { llama_get_ioring_api().close(h); } }
+    };
+    static thread_local tls_ring ring;
+    if (!ring.h) {
+        IORING_CREATE_FLAGS fl = {};
+        if (FAILED(api.create(IORING_VERSION_3, fl, 256, 256, &ring.h))) {
+            ring.h = nullptr;
+        }
+    }
+    return ring.h;
+}
+#endif
+
 size_t llama_read_cached(const llama_memory_ranges & mr) {
 #if defined(_WIN32)
+    if (mr.empty()) {
+        return 0;
+    }
+#if defined(LLAMA_HAVE_IORING)
+    if (HIORING ring = llama_get_tls_ioring(); ring != nullptr) {
+        const auto & api = llama_get_ioring_api();
+        struct citem { HANDLE h; uint64_t off; DWORD len; };
+        static thread_local std::vector<citem> items;
+        items.clear();
+        items.reserve(mr.size());
+        {
+            std::lock_guard<std::mutex> lock(g_direct_mu);
+            for (const auto & r : mr) {
+                if (!r.addr || r.size == 0) { continue; }
+                llama_direct_file * f = llama_direct_find(r.addr, r.size);
+                if (f == nullptr) { continue; }
+                if (f->hc == INVALID_HANDLE_VALUE) {
+                    f->hc = CreateFileW(f->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                            OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, NULL);
+                    if (f->hc == INVALID_HANDLE_VALUE) {
+                        return 0;
+                    }
+                }
+                items.push_back({ f->hc, (uint64_t) ((const uint8_t *) r.addr - f->addr), (DWORD) r.size });
+            }
+        }
+        if (items.empty()) { return 0; }
+        static thread_local std::vector<uint8_t> scratch;
+        size_t total = 0;
+        size_t pos = 0;
+        while (pos < items.size()) {
+            size_t batch_bytes = 0;
+            size_t cnt = 0;
+            constexpr size_t MAX_BATCH_BYTES = 32ULL << 20;
+            while (pos + cnt < items.size() && cnt < 128) {
+                const size_t len = items[pos + cnt].len;
+                if (cnt > 0 && batch_bytes + len > MAX_BATCH_BYTES) { break; }
+                batch_bytes += len;
+                cnt++;
+            }
+            if (scratch.size() < batch_bytes) {
+                scratch.resize(batch_bytes);
+            }
+            size_t off_buf = 0;
+            bool ok = true;
+            for (size_t i = 0; i < cnt; ++i) {
+                const citem & it = items[pos + i];
+                IORING_HANDLE_REF href = IoRingHandleRefFromHandle(it.h);
+                IORING_BUFFER_REF bref = IoRingBufferRefFromPointer(scratch.data() + off_buf);
+                if (FAILED(api.read(ring, href, bref, it.len, it.off, (UINT_PTR) i, IOSQE_FLAGS_NONE))) {
+                    ok = false;
+                    break;
+                }
+                off_buf += it.len;
+            }
+            if (!ok) { break; }
+            UINT32 sub = 0;
+            if (FAILED(api.submit(ring, (UINT32) cnt, INFINITE, &sub))) { break; }
+            for (size_t i = 0; i < cnt; ++i) {
+                IORING_CQE cqe = {};
+                if (SUCCEEDED(api.pop(ring, &cqe)) && SUCCEEDED(cqe.ResultCode)) {
+                    total += cqe.Information;
+                }
+            }
+            pos += cnt;
+        }
+        return total;
+    }
+#endif
     static thread_local std::vector<uint8_t> scratch;
     size_t total = 0;
     for (const auto & r : mr) {

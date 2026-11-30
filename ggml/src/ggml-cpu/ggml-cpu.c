@@ -1664,6 +1664,27 @@ static void ggml_compute_forward_mul_mat_id(
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
+    // Zero-miss short-circuit: if every expert id is -1 (all hits on GPU), zero dst and skip from_float + barriers
+    bool any_active = false;
+    for (int64_t iid1 = 0; iid1 < ids->ne[1] && !any_active; ++iid1) {
+        for (int id = 0; id < n_ids; ++id) {
+            if (*(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]) != -1) {
+                any_active = true;
+                break;
+            }
+        }
+    }
+    if (!any_active) {
+        if (ith == 0) {
+            for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                for (int id = 0; id < n_ids; ++id) {
+                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                }
+            }
+        }
+        return;
+    }
+
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
 

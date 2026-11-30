@@ -2135,18 +2135,22 @@ struct llama_moe_cache::impl {
                 }
                 mr_cpu.resize(k);
             }
-            if (pf_read_on && to_worker && n_tok == 1 && !mr_cpu.empty()) {
-                std::vector<llama_memory_ranges> parts(pf_read_k);
-                size_t next = 0;
-                const size_t piece = (size_t) 512 << 10;
-                for (const auto & r : mr_cpu) {
-                    for (size_t o = 0; o < r.size; o += piece) {
-                        parts[next++ % pf_read_k].push_back({ (const uint8_t *) r.addr + o, std::min(piece, r.size - o) });
+            if (pf_read_on && to_worker && n_tok <= 8 && !mr_cpu.empty()) {
+                if (pf_read_k == 1) {
+                    worker_push_cached(std::move(mr_cpu));
+                } else {
+                    std::vector<llama_memory_ranges> parts(pf_read_k);
+                    size_t next = 0;
+                    const size_t piece = (size_t) 512 << 10;
+                    for (const auto & r : mr_cpu) {
+                        for (size_t o = 0; o < r.size; o += piece) {
+                            parts[next++ % pf_read_k].push_back({ (const uint8_t *) r.addr + o, std::min(piece, r.size - o) });
+                        }
                     }
-                }
-                for (auto & p : parts) {
-                    if (!p.empty()) {
-                        worker_push_cached(std::move(p));
+                    for (auto & p : parts) {
+                        if (!p.empty()) {
+                            worker_push_cached(std::move(p));
+                        }
                     }
                 }
                 mr_cpu.clear();
