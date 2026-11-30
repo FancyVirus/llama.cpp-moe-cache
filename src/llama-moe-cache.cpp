@@ -3086,9 +3086,13 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
         pimpl->sg_decode_step = 0;
         pimpl->sg_refresh_mode = (n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
     } else if (pimpl->sg_async_refresh) {
-        // Zero-graph-flip shadow-logit async refresh: NEVER flip sg_refresh_mode during decode
-        pimpl->sg_refresh_mode = 0;
+        // Hybrid step==1 unbiased full seed (fixes token-1 stale VRAM), then zero-graph-flip async refresh for step >= 2
         pimpl->sg_decode_step += n_tokens;
+        if (pimpl->sg_decode_step == 1 && pimpl->sg_refresh_n > 0) {
+            pimpl->sg_refresh_mode = 2;
+            return pimpl->sg_refresh_mode != prev;
+        }
+        pimpl->sg_refresh_mode = 0;
 
         // 1. Commit any background-staged misses into VRAM + update slot_map_dev & route_bias in-place
         if (pimpl->sg_stage_done && pimpl->sg_stage_done->load(std::memory_order_acquire)) {
@@ -3160,13 +3164,16 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             pimpl->sg_hits.assign(n_layers, {});
             std::vector<int32_t> top_idx;
 
-            // Two-pass admission: edge layers (L0, L43..L47) FIRST so Group 3 is never starved by middle groups
+            // Two-pass admission: edge layers (L0, L43..L47) FIRST (capped at stage_cap/2 on full refresh so middle layers aren't starved)
+            std::vector<bool> dev_synced(pimpl->devices.size(), false);
             for (int pass = 0; pass < 2; ++pass) {
                 if (pass == 1 && (mode == 1 || sg_refresh_edge_only_enabled())) { break; }
+                const size_t pass_cap = (pass == 0 && mode == 2 && !sg_refresh_edge_only_enabled()) ? (stage_cap / 2) : stage_cap;
                 for (auto & g : pimpl->groups) {
                     if (g.sg_logits_bank == nullptr) { continue; }
-                    if (pass == 0) {
+                    if (pass == 0 && !dev_synced[g.id]) {
                         ggml_backend_synchronize(pimpl->devices[g.id].backend);
+                        dev_synced[g.id] = true;
                     }
                     const int32_t n_exp = (int32_t) g.ref[0]->ne[2];
                     const size_t n_sgl = g.sg_layers.size();
@@ -3175,7 +3182,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                         const int32_t il = g.sg_layers[s];
                         const bool is_edge = sg_is_edge_tier_layer(il, n_layers);
                         if ((pass == 0) != is_edge) { continue; }
-                        const int32_t max_per_layer = is_edge ? 4 : 1;
+                        const int32_t max_per_layer = is_edge ? 4 : 2;
                         const float * row = g.sg_logits_host.data() + s * (size_t) n_exp;
                         const int32_t * slots = (const int32_t *) pimpl->layers[il].slot_map->data;
                         top_idx.resize(n_exp);
@@ -3198,7 +3205,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                                 if (g.banks[ip]->type != l.experts[ip]->type) { same_type = false; break; }
                                 exp_bytes += g.banks[ip]->nb[2];
                             }
-                            if (!same_type || total_bytes + exp_bytes > stage_cap) { continue; }
+                            if (!same_type || total_bytes + exp_bytes > pass_cap) { continue; }
                             llama_moe_cache::impl::sg_staged item;
                             item.il = il;
                             item.e  = e;

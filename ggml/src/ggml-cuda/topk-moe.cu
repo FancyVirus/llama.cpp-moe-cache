@@ -282,6 +282,9 @@ __global__ void topk_moe_cuda(const float *         logits,
             }
             if (threadIdx.x == 0) {
                 ids[k] = -1;
+                if (slots_out != nullptr) {
+                    slots_out[k] = -1;
+                }
             }
             continue;
         }
@@ -353,6 +356,9 @@ __global__ void topk_moe_cuda(const float *         logits,
             }
             if (threadIdx.x == 0) {
                 ids[k] = -1;
+                if (slots_out != nullptr) {
+                    slots_out[k] = -1;
+                }
             }
             continue;
         }
