@@ -301,7 +301,8 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
                 return v && atoi(v) != 0;
             }();
             if (mmq_few_ada && (type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-                                type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0)) {
+                                type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                                type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ3_S)) {
                 return 1;
             }
             return MMVQ_MAX_BATCH_SIZE;
