@@ -3150,7 +3150,8 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             pimpl->sg_d2h_mode = 0;
             const int32_t n_layers = (int32_t) pimpl->layers.size();
             const int32_t k_top = pimpl->n_expert_used;
-            const int32_t max_per_layer = (mode == 1) ? 3 : 2;
+            static size_t rr_offset = 0;
+            const size_t rr_start = (mode == 2) ? (rr_offset += 12) : 0;
             const bool have_pinned = !pimpl->dstages.empty() && pimpl->dstages[0] != nullptr && pimpl->dstages[0]->base != nullptr;
             const size_t stage_cap = have_pinned ? std::min<size_t>(32ULL << 20, pimpl->dstages[0]->cap) : (32ULL << 20);
             std::vector<std::pair<uint8_t *, llama_memory_range>> stage;
@@ -3163,11 +3164,14 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                 if (g.sg_logits_bank == nullptr) { continue; }
                 ggml_backend_synchronize(pimpl->devices[g.id].backend);
                 const int32_t n_exp = (int32_t) g.ref[0]->ne[2];
-                for (size_t s = 0; s < g.sg_layers.size(); ++s) {
+                const size_t n_sgl = g.sg_layers.size();
+                for (size_t s_i = 0; s_i < n_sgl; ++s_i) {
+                    const size_t s = (s_i + rr_start) % n_sgl;
                     const int32_t il = g.sg_layers[s];
                     const bool is_edge = sg_is_edge_tier_layer(il, n_layers);
                     if (mode == 1 && !is_edge) { continue; }
                     if (mode == 2 && sg_refresh_edge_only_enabled() && !is_edge) { continue; }
+                    const int32_t max_per_layer = is_edge ? (mode == 1 ? 4 : 2) : 1;
                     const float * row = g.sg_logits_host.data() + s * (size_t) n_exp;
                     const int32_t * slots = (const int32_t *) pimpl->layers[il].slot_map->data;
                     top_idx.resize(n_exp);
@@ -3249,7 +3253,7 @@ void llama_moe_cache::end_decode_step(int64_t n_tokens) {
         (step == 1 || step == pimpl->sg_refresh_first ||
          (step > pimpl->sg_refresh_first && (step % pimpl->sg_refresh_n) == 0));
     const bool edge_ref = pimpl->sg_refresh_edge_n > 0 &&
-        (step == 1 || (step % pimpl->sg_refresh_edge_n) == 0);
+        (step == 1 || step == 4 || (step % pimpl->sg_refresh_edge_n) == 0);
     if (!full_ref && !edge_ref) {
         return;
     }

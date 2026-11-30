@@ -2111,31 +2111,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // Fused MUL_MAT_ID(down_exps) + MOE_WEIGHTED_REDUCTION (ncols_dst == 1, -48 launches/tok)
-    if (node->op == GGML_OP_MUL_MAT_ID && !scaled_mm &&
-            node->ne[2] == 1 && node->ne[3] == 1 &&
-            node->src[0]->ne[3] == 1 && node->src[1]->ne[3] == 1 &&
-            !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-            i + 1 < cgraph->n_nodes &&
-            ggml_node_get_use_count(cgraph, i) == 1 &&
-            ggml_cuda_should_fuse_mul_mat_vec_q(node)) {
-        ggml_cuda_moe_weighted_reduction_match match;
-        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) &&
-                match.experts == node &&
-                match.dst->ne[0] == node->ne[0] && match.dst->ne[1] == 1 &&
-                match.dst->ne[2] == 1 && match.dst->ne[3] == 1) {
-            const int total_nodes = 1 + match.node_count;
-            const int output_idx  = i + match.node_count;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_nodes, &output_idx, 1)) {
-                ggml_cuda_mm_fusion_args_host fusion{};
-                fusion.moe_weights      = match.weights;
-                fusion.moe_expert_scale = match.expert_scale;
-                ggml_cuda_mul_mat_vec_q(*cuda_ctx, node->src[0], node->src[1], node->src[2], match.dst, &fusion);
-                return match.node_count;
-            }
-        }
-    }
-
+    // NOTE: Serializing MUL_MAT_ID(down_exps) across e=0..k-1 inside gridDim.y=1 regressed -5.4 tok/s
+    // (halved SM occupancy via has_fusion tmp_shared_gate + lost parallel expert waves across 46 SMs).
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {

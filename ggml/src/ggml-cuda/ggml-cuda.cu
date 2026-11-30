@@ -3758,14 +3758,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
             GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
 
-            // Skip redundant fork/join when adjacent quantized MUL_MATs will fuse horizontally on stream 0
+            // Skip fork/join when adjacent sibling MUL_MATs are expanded together (lets horizontal multi-MMVQ + GDN fusions run on stream 0)
             if (root_node_idx + 2 < cgraph->n_nodes &&
                 cgraph->nodes[root_node_idx + 1]->op == GGML_OP_MUL_MAT &&
                 cgraph->nodes[root_node_idx + 2]->op == GGML_OP_MUL_MAT &&
                 cgraph->nodes[root_node_idx + 1]->src[1] == root_node &&
-                cgraph->nodes[root_node_idx + 2]->src[1] == root_node &&
-                cgraph->nodes[root_node_idx + 1]->src[0]->type == cgraph->nodes[root_node_idx + 2]->src[0]->type &&
-                ggml_is_quantized(cgraph->nodes[root_node_idx + 1]->src[0]->type)) {
+                cgraph->nodes[root_node_idx + 2]->src[1] == root_node) {
                 continue;
             }
 
