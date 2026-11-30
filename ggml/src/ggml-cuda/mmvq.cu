@@ -291,10 +291,22 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
 
 // Host function: returns the max batch size for the current arch+type at runtime.
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
-    // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
+    // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID
+    // (opt-in LLAMA_CUDA_MMQ_FEW_ADA=1 lowers Ada threshold to 1 for mmq-few-supported types so n_tok=2..8 uses mmq-few).
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         cc = ggml_cuda_highest_compiled_arch(cc);
-        if (cc == GGML_CUDA_CC_PASCAL || cc == GGML_CUDA_CC_VOLTA || cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+        if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+            static const bool mmq_few_ada = [] {
+                const char * v = getenv("LLAMA_CUDA_MMQ_FEW_ADA");
+                return v && atoi(v) != 0;
+            }();
+            if (mmq_few_ada && (type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+                                type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0)) {
+                return 1;
+            }
+            return MMVQ_MAX_BATCH_SIZE;
+        }
+        if (cc == GGML_CUDA_CC_PASCAL || cc == GGML_CUDA_CC_VOLTA) {
             return MMVQ_MAX_BATCH_SIZE;
         }
         if (cc >= GGML_CUDA_CC_TURING) {

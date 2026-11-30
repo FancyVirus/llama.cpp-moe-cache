@@ -1549,6 +1549,54 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
     }
 
+    // Online dense projection compression (LLAMA_DENSE_QUANT_MID=q3_k|q4_k, LLAMA_DENSE_QUANT_LAYERS=lo,hi, model-agnostic)
+    static const ggml_type dense_mid_quant = [] {
+        const char * v = getenv("LLAMA_DENSE_QUANT_MID");
+        if (v && (strcmp(v, "q3_k") == 0 || strcmp(v, "Q3_K") == 0)) { return GGML_TYPE_Q3_K; }
+        if (v && (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0)) { return GGML_TYPE_Q4_K; }
+        return GGML_TYPE_COUNT;
+    }();
+    static const int dense_mid_lo = [] { const char * v = getenv("LLAMA_DENSE_QUANT_LAYERS"); return v && *v ? atoi(v) : 4; }();
+    static const int dense_mid_hi = [] {
+        const char * v = getenv("LLAMA_DENSE_QUANT_LAYERS");
+        if (!v || !*v) { return 42; }
+        const char * c = strchr(v, ',');
+        return c ? atoi(c + 1) : 42;
+    }();
+    if (dense_mid_quant != GGML_TYPE_COUNT && tn.bid >= dense_mid_lo && tn.bid <= dense_mid_hi &&
+            tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+            (tn.tensor == LLM_TENSOR_ATTN_QKV || tn.tensor == LLM_TENSOR_ATTN_GATE || tn.tensor == LLM_TENSOR_SSM_OUT ||
+             tn.tensor == LLM_TENSOR_ATTN_Q || tn.tensor == LLM_TENSOR_ATTN_K || tn.tensor == LLM_TENSOR_ATTN_V || tn.tensor == LLM_TENSOR_ATTN_OUT) &&
+            (t_meta.type == GGML_TYPE_Q4_K || t_meta.type == GGML_TYPE_Q5_K || t_meta.type == GGML_TYPE_Q6_K || t_meta.type == GGML_TYPE_Q8_0) &&
+            t_meta.type != dense_mid_quant &&
+            (t_meta.ne[0] % ggml_blck_size(dense_mid_quant) == 0)) {
+        t_meta.type  = dense_mid_quant;
+        t_meta.nb[0] = ggml_type_size(dense_mid_quant);
+        t_meta.nb[1] = ggml_row_size(dense_mid_quant, t_meta.ne[0]);
+        t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
+        t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
+    }
+
+    // Online shared-expert down-quantization (LLAMA_SHEXP_QUANT=q4_k|q3_k, model-agnostic)
+    static const ggml_type shexp_quant = [] {
+        const char * v = getenv("LLAMA_SHEXP_QUANT");
+        if (v && (strcmp(v, "q3_k") == 0 || strcmp(v, "Q3_K") == 0)) { return GGML_TYPE_Q3_K; }
+        if (v && (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0)) { return GGML_TYPE_Q4_K; }
+        return GGML_TYPE_COUNT;
+    }();
+    if (shexp_quant != GGML_TYPE_COUNT && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+            (tn.tensor == LLM_TENSOR_FFN_DOWN_SHEXP || tn.tensor == LLM_TENSOR_FFN_GATE_SHEXP || tn.tensor == LLM_TENSOR_FFN_UP_SHEXP) &&
+            (t_meta.type == GGML_TYPE_Q5_K || t_meta.type == GGML_TYPE_Q6_K || t_meta.type == GGML_TYPE_Q8_0 ||
+             (shexp_quant == GGML_TYPE_Q3_K && t_meta.type == GGML_TYPE_Q4_K)) &&
+            t_meta.type != shexp_quant &&
+            (t_meta.ne[0] % ggml_blck_size(shexp_quant) == 0)) {
+        t_meta.type  = shexp_quant;
+        t_meta.nb[0] = ggml_type_size(shexp_quant);
+        t_meta.nb[1] = ggml_row_size(shexp_quant, t_meta.ne[0]);
+        t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
+        t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
+    }
+
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
         return nullptr;
@@ -1934,7 +1982,25 @@ bool llama_model_loader::load_all_data(
                 src_f32 = f32_tmp.data();
             }
             std::vector<uint8_t> q_tmp(n_size);
-            ggml_quantize_chunk(cur->type, src_f32, q_tmp.data(), 0, ggml_nrows(cur), cur->ne[0], nullptr);
+            const int64_t nrows = ggml_nrows(cur);
+            const int64_t ncols = cur->ne[0];
+            const int n_threads = (nrows >= 256) ? std::max(1, std::min(16, (int) std::thread::hardware_concurrency())) : 1;
+            if (n_threads > 1) {
+                std::vector<std::thread> workers;
+                workers.reserve(n_threads);
+                const int64_t chunk = (nrows + n_threads - 1) / n_threads;
+                for (int t = 0; t < n_threads; ++t) {
+                    const int64_t r0 = t * chunk;
+                    const int64_t r1 = std::min(nrows, r0 + chunk);
+                    if (r0 >= r1) { break; }
+                    workers.emplace_back([&, r0, r1]() {
+                        ggml_quantize_chunk(cur->type, src_f32, q_tmp.data(), r0 * ncols, r1 - r0, ncols, nullptr);
+                    });
+                }
+                for (auto & w : workers) { w.join(); }
+            } else {
+                ggml_quantize_chunk(cur->type, src_f32, q_tmp.data(), 0, nrows, ncols, nullptr);
+            }
             if (check_tensors && !ggml_validate_row_data(cur->type, q_tmp.data(), n_size)) {
                 throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
             }
