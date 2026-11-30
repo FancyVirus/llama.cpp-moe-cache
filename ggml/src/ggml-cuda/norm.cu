@@ -1366,6 +1366,96 @@ void ggml_cuda_op_scalar_sigmoid_mul_add_fused(ggml_backend_cuda_context & ctx,
     }
 }
 
+template <typename T_w, bool has_add>
+static __global__ void scalar_mm_sigmoid_mul_add_f32(
+        const T_w * __restrict__   w,
+        const float * __restrict__ x_in,
+        const float * __restrict__ x,
+        const float * __restrict__ add,
+        float * __restrict__       dst,
+        const int                  K,
+        const int                  ncols) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float * xin_row = x_in + (size_t) row * K;
+
+    float sum = 0.0f;
+    for (int j = tid; j < K; j += blockDim.x) {
+        sum += ggml_cuda_cast<float>(w[j]) * xin_row[j];
+    }
+    sum = warp_reduce_sum<WARP_SIZE>(sum);
+    __shared__ float smem[8];
+    if (tid % WARP_SIZE == 0) {
+        smem[tid / WARP_SIZE] = sum;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            total += smem[i];
+        }
+        smem[0] = 1.0f / (1.0f + expf(-total));
+    }
+    __syncthreads();
+    const float g = smem[0];
+
+    const size_t base = (size_t) row * ncols;
+    if ((ncols & 3) == 0) {
+        const int n4 = ncols >> 2;
+        const float4 * x4   = (const float4 *) (x + base);
+        const float4 * add4 = has_add ? (const float4 *) (add + base) : nullptr;
+        float4 *       dst4 = (float4 *) (dst + base);
+        for (int j = tid; j < n4; j += blockDim.x) {
+            float4 v = x4[j];
+            v.x *= g; v.y *= g; v.z *= g; v.w *= g;
+            if constexpr (has_add) {
+                const float4 a = add4[j];
+                v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
+            }
+            dst4[j] = v;
+        }
+    } else {
+        for (int j = tid; j < ncols; j += blockDim.x) {
+            float v = x[base + j] * g;
+            if constexpr (has_add) {
+                v += add[base + j];
+            }
+            dst[base + j] = v;
+        }
+    }
+}
+
+void ggml_cuda_op_scalar_mm_sigmoid_mul_add_fused(ggml_backend_cuda_context & ctx,
+                                                  const ggml_tensor *         w_src,
+                                                  const ggml_tensor *         x_in,
+                                                  const ggml_tensor *         x_src,
+                                                  const ggml_tensor *         add_src,
+                                                  ggml_tensor *               dst) {
+    const int K      = (int) w_src->ne[0];
+    const int ncols  = (int) x_src->ne[0];
+    const int nrows  = (int) x_src->ne[1];
+    constexpr int bs = 256; // 8 warps
+    auto dispatch = [&](auto tag) {
+        using T_w = decltype(tag);
+        if (add_src != nullptr) {
+            scalar_mm_sigmoid_mul_add_f32<T_w, true><<<nrows, bs, 0, ctx.stream()>>>(
+                (const T_w *) w_src->data, (const float *) x_in->data,
+                (const float *) x_src->data, (const float *) add_src->data, (float *) dst->data, K, ncols);
+        } else {
+            scalar_mm_sigmoid_mul_add_f32<T_w, false><<<nrows, bs, 0, ctx.stream()>>>(
+                (const T_w *) w_src->data, (const float *) x_in->data,
+                (const float *) x_src->data, nullptr, (float *) dst->data, K, ncols);
+        }
+    };
+    switch (w_src->type) {
+        case GGML_TYPE_F32:  dispatch(float{});       break;
+        case GGML_TYPE_F16:  dispatch(half{});        break;
+        case GGML_TYPE_BF16: dispatch(nv_bfloat16{}); break;
+        default: GGML_ABORT("unsupported weight type");
+    }
+}
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients
     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass

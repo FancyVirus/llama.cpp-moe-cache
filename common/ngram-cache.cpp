@@ -193,7 +193,7 @@ void common_ngram_cache_draft(
                 }
                 drafted_token = try_draft(nc_static, ngram_static_3);
             }
-            if (drafted_token == LLAMA_TOKEN_NULL) {
+            if (drafted_token == LLAMA_TOKEN_NULL && draft.size() == 1) {
                 drafted_token = try_draft(nc_static, ngram_static);
             }
         }

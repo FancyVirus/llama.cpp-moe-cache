@@ -2768,6 +2768,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     struct seq_info {
         size_t cache_size = 0; // number of tokens in n-gram cache
 
+        float    ema_acc        = 0.75f; // online EMA of accepted draft tokens per verify step
+        uint32_t n_verif        = 0;
+        uint32_t cooldown_steps = 0;     // 1-token decode steps before next probe
+        uint32_t cooldown_len   = 12;    // backs off up to 24 on repeated empty probes
+        uint16_t last_drafted   = 0;
+
         common_ngram_cache ngram_cache_context;
         common_ngram_cache ngram_cache_dynamic;
         common_ngram_cache ngram_cache_static;
@@ -2843,8 +2849,14 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
-        sinfos[seq_id].cache_size = 0;
-        sinfos[seq_id].ngram_cache_context.clear();
+        auto & sinfo = sinfos[seq_id];
+        sinfo.cache_size     = 0;
+        sinfo.ema_acc        = 0.75f;
+        sinfo.n_verif        = 0;
+        sinfo.cooldown_steps = 0;
+        sinfo.cooldown_len   = 12;
+        sinfo.last_drafted   = 0;
+        sinfo.ngram_cache_context.clear();
     }
 
     void draft_one(
@@ -2863,8 +2875,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         inp.push_back(dparams.id_last);
 
         if (sinfo.cache_size < inp.size()) {
-            // Update context ngram cache with the full history so n-grams
-            // ending at the new tokens have their preceding context
+            // Update context ngram cache even during cooldown so cache stays warm
             common_ngram_cache_update(
                     sinfo.ngram_cache_context,
                     LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
@@ -2872,10 +2883,27 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             sinfo.cache_size = inp.size();
         }
 
+        if (sinfo.cooldown_steps > 0) {
+            sinfo.cooldown_steps--;
+            sinfo.last_drafted = 0;
+            return;
+        }
+
+        uint16_t eff_n_draft = n_draft;
+        if (sinfo.n_verif >= 4) {
+            if (sinfo.ema_acc >= 0.55f) {
+                eff_n_draft = n_draft;
+            } else if (sinfo.ema_acc >= 0.35f) {
+                eff_n_draft = std::min<uint16_t>(n_draft, 2);
+            } else {
+                eff_n_draft = 1;
+            }
+        }
+
         result.push_back(dparams.id_last);
 
         common_ngram_cache_draft(
-                inp, result, n_draft, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
+                inp, result, eff_n_draft, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
                 sinfo.ngram_cache_context,
                 sinfo.ngram_cache_dynamic,
                 sinfo.ngram_cache_static);
@@ -2884,6 +2912,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             // delete first token in result (which is the id_last token)
             result.erase(result.begin());
         }
+        sinfo.last_drafted = (uint16_t) result.size();
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -2904,8 +2933,21 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        auto & sinfo = sinfos[seq_id];
+        if (is_other || sinfo.last_drafted == 0) {
+            return;
+        }
+        constexpr float alpha = 0.20f;
+        sinfo.ema_acc = (1.0f - alpha) * sinfo.ema_acc + alpha * (float) n_accepted;
+        sinfo.n_verif++;
+        if (n_accepted > 0) {
+            sinfo.cooldown_len = 12;
+        } else if (sinfo.n_verif >= 4 && sinfo.ema_acc < 0.22f) {
+            sinfo.cooldown_steps = sinfo.cooldown_len;
+            sinfo.cooldown_len   = std::min<uint32_t>(sinfo.cooldown_len * 2, 24);
+        }
+        sinfo.last_drafted = 0;
     }
 };
 
