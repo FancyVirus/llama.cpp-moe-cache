@@ -1327,12 +1327,29 @@ struct llama_moe_cache::impl {
             }
             write_trace_header(split_sum);
         }
+        const double sg_share = [] {
+            const char * v = getenv("LLAMA_MOE_CACHE_SG_SHARE");
+            return v && *v ? std::clamp(atof(v), 0.0, 0.98) : 0.0;
+        }();
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            double group_frac = (double) g.host_bytes / d.host_bytes;
+            if (sg_share > 0.0 && supergraph_edge > 0) {
+                size_t sg_bytes = 0, edge_bytes = 0;
+                for (const group & o : groups) {
+                    if (o.id == g.id) {
+                        if (is_supergraph_layer(o.layers[0])) { sg_bytes += o.host_bytes; } else { edge_bytes += o.host_bytes; }
+                    }
+                }
+                if (sg_bytes > 0 && edge_bytes > 0) {
+                    const bool is_sg = is_supergraph_layer(g.layers[0]);
+                    group_frac = is_sg ? (sg_share * g.host_bytes / sg_bytes) : ((1.0 - sg_share) * g.host_bytes / edge_bytes);
+                }
+            }
+            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*group_frac);
             const int32_t max_slots = g.layers.size()*n_expert;
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
@@ -1440,7 +1457,7 @@ struct llama_moe_cache::impl {
                 if (route_bias_alpha > 0.0f || sg) {
                     l.route_bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
                     ggml_format_name(l.route_bias, "moe_cache.route_bias-%d", il);
-                    l.route_bias_host.assign((size_t) g.ref[0]->ne[2], 1.0f);
+                    l.route_bias_host.assign((size_t) g.ref[0]->ne[2], sg ? -1.0f : 1.0f);
                 }
                 if (sg) {
                     l.slot_map_dev = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
@@ -1650,8 +1667,8 @@ struct llama_moe_cache::impl {
         const int32_t * slots = (const int32_t *) l.slot_map->data;
         const size_t ne = l.route_bias_host.size();
         const bool sg = l.slot_map_dev != nullptr;
-        const float hi = sg ? 1.0f : (1.0f + route_bias_alpha);
-        const float lo = sg ? 0.0f : 1.0f;
+        const float hi = sg ? 0.0f : (1.0f + route_bias_alpha);
+        const float lo = sg ? -1.0f : 1.0f;
         bool changed = false;
         for (size_t e = 0; e < ne; ++e) {
             const float v = slots[e] < g.n_slots ? hi : lo;

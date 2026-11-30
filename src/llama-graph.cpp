@@ -2394,6 +2394,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
+    // Layer-wise heterogeneous Top-K: optionally use fewer active experts on Super-Graph layers during decode
+    static const int64_t sg_topk = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_TOPK");
+        return v && *v ? (int64_t) atoi(v) : 0;
+    }();
+    if (selected_experts_in == nullptr && moe_cache != nullptr && n_tokens == 1 && il >= 0 &&
+            moe_cache->is_supergraph(il) && sg_topk > 0 && sg_topk < n_expert_used) {
+        n_expert_used = sg_topk;
+    }
+
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
@@ -2479,7 +2489,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (selected_experts_in == nullptr && moe_cache != nullptr && il >= 0 &&
             (n_tokens == 1 || (n_tokens <= 8 && !moe_cache->is_supergraph(il)))) {
         if (ggml_tensor * rb = moe_cache->route_bias(il); rb != nullptr && rb->ne[0] == n_expert) {
-            if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+            if (moe_cache->is_supergraph(il)) {
+                // Additive {0.0f, -1.0f} mask preserves ggml_cuda_topk_moe_fusion
+                selection_probs = ggml_add(ctx0, selection_probs, rb);
+            } else if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
                 selection_probs = ggml_add(ctx0, selection_probs, ggml_scale_bias(ctx0, rb, 1.0f, -1.0f));
             } else {
                 selection_probs = ggml_mul(ctx0, selection_probs, rb);
@@ -2575,7 +2588,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const int32_t k_la = moe_cache->lookahead_k();
         const int32_t d_la = moe_cache->lookahead_dist();
         const int32_t nl   = il + d_la;
-        ggml_tensor * next_gate = (k_la > 0 && nl < (int32_t) model.layers.size()) ? model.layers[nl].ffn_gate_inp : nullptr;
+        ggml_tensor * next_gate = (k_la > 0 && nl < (int32_t) model.layers.size() &&
+                !(n_tokens == 1 && moe_cache->is_supergraph(nl))) ? model.layers[nl].ffn_gate_inp : nullptr;
         if (next_gate != nullptr && next_gate->buffer == gate_inp->buffer &&
                 next_gate->ne[0] == cur->ne[0] && next_gate->ne[1] == n_expert) {
             ggml_tensor * pred_logits = ggml_mul_mat(ctx0, next_gate, cur); // [n_expert, n_tokens]
@@ -2797,7 +2811,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    const uint32_t n_expert_used_il = std::min<uint32_t>(hparams.n_expert_used(il), (uint32_t) n_expert_used);
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
