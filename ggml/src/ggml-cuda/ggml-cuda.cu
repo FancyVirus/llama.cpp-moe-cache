@@ -462,7 +462,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
         // Setting device scheduling strategy for iGPUs with cc121 to "spinning" to avoid delays in cuda synchronize calls.
         // TODO: Check for future drivers the default scheduling strategy and
         // remove this call again when cudaDeviceScheduleSpin is default.
-        if (prop.major == 12 && prop.minor == 1) {
+        static const bool force_spin = [] {
+            const char * v = getenv("GGML_CUDA_SPIN");
+            return v && atoi(v) != 0;
+        }();
+        if ((prop.major == 12 && prop.minor == 1) || force_spin) {
             CUDA_CHECK(cudaSetDevice(physical_id));
             CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
         }
@@ -3794,8 +3798,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     }
                 }
 
-                if (!found_branch && is_noop(curr_node)) {
-                    // we can put it in any branch because it will be ignored
+                if (!found_branch && (is_noop(curr_node) || curr_node->op == GGML_OP_GET_ROWS)) {
+                    // noop or independent state-fetch (e.g. GDN conv/ssm GET_ROWS): assign to branch 0
                     nodes_per_branch[0].push_back({ curr_node });
                 }
             }

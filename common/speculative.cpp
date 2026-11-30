@@ -2844,6 +2844,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
         sinfos[seq_id].cache_size = 0;
+        sinfos[seq_id].ngram_cache_context.clear();
     }
 
     void draft_one(
