@@ -62,6 +62,8 @@ public:
 
     // Deterministic Cache-Aware Routing: [n_expert] F32 GPU tensor (1 + alpha for VRAM hits, 1 for misses; nullptr when off)
     ggml_tensor * route_bias(int32_t il) const;
+    // Zero-Sync Pure-VRAM Super-Graph: true if layer il runs zero-sync on GPU for n_tokens == 1
+    bool is_supergraph(int32_t il) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data

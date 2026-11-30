@@ -378,6 +378,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * weights_src = nullptr; // [1, n_used, n_tokens] router weights for weight-aware dynamic skip
         ggml_tensor * renorm_dev  = nullptr; // [1, 1, 8] F32 GPU tensor for surviving-weight renormalization
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+        ggml_tensor * slot_map_dev = nullptr; // [1, n_expert] I32 GPU-resident slot map for Zero-Sync Pure-VRAM Super-Graph
     };
 
     struct binding {
@@ -583,6 +584,14 @@ struct llama_moe_cache::impl {
     // i31: cross-layer quasi-hidden-state lookahead prefetch (100% lossless, prefetch-only)
     const int32_t lookahead_k    = [] { const char * v = getenv("LLAMA_MOE_CACHE_LOOKAHEAD"); return v ? std::max(0, std::min(64, atoi(v))) : 0; }();
     const int32_t lookahead_dist = [] { const char * v = getenv("LLAMA_MOE_CACHE_LOOKAHEAD_DIST"); return v ? std::max(1, std::min(3, atoi(v))) : 1; }();
+    // Zero-Sync Pure-VRAM Middle-Layer Super-Graph: LLAMA_MOE_CACHE_SUPERGRAPH_EDGE=E
+    // 0 = off; >0 = protect edge layers [0..E-1] and [n_layer-E..n_layer-1], middle layers run zero-sync on GPU; -1 = all layers zero-sync.
+    const int32_t supergraph_edge  = [] { const char * v = getenv("LLAMA_MOE_CACHE_SUPERGRAPH_EDGE"); return v && *v ? atoi(v) : 0; }();
+    bool is_supergraph_layer(int32_t il) const {
+        if (supergraph_edge == 0 || il < 0 || il >= (int32_t) layers.size()) { return false; }
+        if (supergraph_edge < 0) { return true; }
+        return il >= supergraph_edge && il < (int32_t) layers.size() - supergraph_edge;
+    }
     // Deterministic Cache-Aware Routing (near-lossless): LLAMA_MOE_CACHE_ROUTE_BIAS=alpha (e.g. 0.05..1.00)
     const float   route_bias_alpha = [] { const char * v = getenv("LLAMA_MOE_CACHE_ROUTE_BIAS"); return v && *v ? std::max(0.0f, (float) atof(v)) : 0.0f; }();
     // Router-Weight-Aware Dynamic Expert Skip + Surviving-Weight Renormalization: LLAMA_MOE_CACHE_SKIP_WT=tau (e.g. 0.25..0.55)
@@ -1226,7 +1235,10 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int32_t id = (int32_t) (it_dev - devices.begin());
-            auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.id == id && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows; });
+            const bool sg_il = is_supergraph_layer((int32_t) il);
+            auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) {
+                return g.id == id && is_supergraph_layer(g.layers[0]) == sg_il && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows;
+            });
             if (it == groups.end()) {
                 groups.emplace_back();
                 it = groups.end() - 1;
@@ -1335,7 +1347,9 @@ struct llama_moe_cache::impl {
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
             }
-            const size_t extra_dev = (route_bias_alpha > 0.0f ? g.layers.size() : 0) + (skip_wt_ratio > 0.0f ? g.layers.size() : 0);
+            size_t n_sg = 0;
+            for (int32_t il : g.layers) { if (is_supergraph_layer(il)) { n_sg++; } }
+            const size_t extra_dev = (route_bias_alpha > 0.0f ? g.layers.size() : n_sg) + n_sg + (skip_wt_ratio > 0.0f ? g.layers.size() : 0);
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + extra_dev;
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
@@ -1422,10 +1436,15 @@ struct llama_moe_cache::impl {
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
                 }
-                if (route_bias_alpha > 0.0f) {
+                const bool sg = is_supergraph_layer(il);
+                if (route_bias_alpha > 0.0f || sg) {
                     l.route_bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
                     ggml_format_name(l.route_bias, "moe_cache.route_bias-%d", il);
                     l.route_bias_host.assign((size_t) g.ref[0]->ne[2], 1.0f);
+                }
+                if (sg) {
+                    l.slot_map_dev = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
                 }
                 if (skip_wt_ratio > 0.0f) {
                     l.renorm_dev = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, 8);
@@ -1489,6 +1508,9 @@ struct llama_moe_cache::impl {
                     }
                     if (layers[il].route_bias != nullptr) {
                         ggml_backend_tensor_set(layers[il].route_bias, layers[il].route_bias_host.data(), 0, ggml_nbytes(layers[il].route_bias));
+                    }
+                    if (layers[il].slot_map_dev != nullptr && layers[il].slot_map != nullptr) {
+                        ggml_backend_tensor_set(layers[il].slot_map_dev, layers[il].slot_map->data, 0, ggml_nbytes(layers[il].slot_map_dev));
                     }
                     if (layers[il].renorm_dev != nullptr) {
                         const float ones[8] = { 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f };
@@ -1621,16 +1643,18 @@ struct llama_moe_cache::impl {
     }
 
     void sync_route_bias(int32_t il) {
-        if (route_bias_alpha <= 0.0f || il < 0 || il >= (int32_t) layers.size()) { return; }
+        if (il < 0 || il >= (int32_t) layers.size()) { return; }
         layer & l = layers[il];
         if (l.route_bias == nullptr || l.ig < 0) { return; }
         const group & g = groups[l.ig];
         const int32_t * slots = (const int32_t *) l.slot_map->data;
         const size_t ne = l.route_bias_host.size();
-        const float hi = 1.0f + route_bias_alpha;
+        const bool sg = l.slot_map_dev != nullptr;
+        const float hi = sg ? 1.0f : (1.0f + route_bias_alpha);
+        const float lo = sg ? 0.0f : 1.0f;
         bool changed = false;
         for (size_t e = 0; e < ne; ++e) {
-            const float v = slots[e] < g.n_slots ? hi : 1.0f;
+            const float v = slots[e] < g.n_slots ? hi : lo;
             if (l.route_bias_host[e] != v) {
                 l.route_bias_host[e] = v;
                 changed = true;
@@ -1638,6 +1662,9 @@ struct llama_moe_cache::impl {
         }
         if (changed) {
             ggml_backend_tensor_set_async(backend(il), l.route_bias, l.route_bias_host.data(), 0, ggml_nbytes(l.route_bias));
+            if (sg) {
+                ggml_backend_tensor_set_async(backend(il), l.slot_map_dev, slots, 0, ggml_nbytes(l.slot_map_dev));
+            }
         }
     }
 
@@ -1757,7 +1784,7 @@ struct llama_moe_cache::impl {
             bytes_ram += sz;
         }
         llama_prefetch(std::move(mr));
-        if (route_bias_alpha > 0.0f) {
+        if (route_bias_alpha > 0.0f || supergraph_edge != 0) {
             for (const group & g : groups) {
                 for (int32_t il : g.layers) {
                     sync_route_bias(il);
@@ -1986,7 +2013,8 @@ struct llama_moe_cache::impl {
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
+        // Super-Graph layers use full admission (share_q = 0) during prompt eval so prompt topic experts populate VRAM before decode
+        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots && !(l.slot_map_dev != nullptr && n_tok > 1) ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
@@ -2479,7 +2507,12 @@ struct llama_moe_cache::impl {
             }
         }
 
-        if (route_bias_alpha > 0.0f) {
+        if (l.slot_map_dev != nullptr) {
+            // Sync all Super-Graph layers in this group so any cross-layer eviction during prompt eval updates slot_map_dev & route_bias
+            for (int32_t jl : g.layers) {
+                sync_route_bias(jl);
+            }
+        } else if (route_bias_alpha > 0.0f) {
             sync_route_bias(il);
         }
 
@@ -2691,6 +2724,10 @@ ggml_tensor * llama_moe_cache::route_bias(int32_t il) const {
     return pimpl->layers[il].route_bias;
 }
 
+bool llama_moe_cache::is_supergraph(int32_t il) const {
+    return pimpl->is_supergraph_layer(il);
+}
+
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * pred_next_experts) const {
     // looped architectures (e.g. inkling2_loop) number the extra passes as virtual layers past the physical ones; the
     // cache is per physical layer, which the binding of the layer's expert tensor names
@@ -2743,6 +2780,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ids = ggml_cont(ctx0, ids);
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
+    // Zero-Sync Pure-VRAM Super-Graph: for protected middle layers on single-token decode (n_tokens == 1),
+    // read GPU-resident slot_map_dev directly with no host-weight split, no copy() callback, and no CPU split.
+    if (selected_experts->ne[1] == 1 && pimpl->layers[il].slot_map_dev != nullptr) {
+        ggml_tensor * slots = ggml_get_rows(ctx0, pimpl->layers[il].slot_map_dev, ids);
+        if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
+            return {};
+        }
+        ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
+        g.cb(slots, "ffn_moe_slots", il);
+        ggml_build_forward_expand(g.gf, slots);
+        return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), nullptr, nullptr };
+    }
 
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map

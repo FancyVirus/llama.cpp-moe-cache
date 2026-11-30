@@ -2476,7 +2476,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     // Deterministic Cache-Aware Routing: nudge selection_probs toward VRAM-resident experts (weights still read unbiased probs)
-    if (selected_experts_in == nullptr && moe_cache != nullptr && n_tokens <= 8 && il >= 0) {
+    if (selected_experts_in == nullptr && moe_cache != nullptr && il >= 0 &&
+            (n_tokens == 1 || (n_tokens <= 8 && !moe_cache->is_supergraph(il)))) {
         if (ggml_tensor * rb = moe_cache->route_bias(il); rb != nullptr && rb->ne[0] == n_expert) {
             if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
                 selection_probs = ggml_add(ctx0, selection_probs, ggml_scale_bias(ctx0, rb, 1.0f, -1.0f));
@@ -2526,8 +2527,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         } else if (hparams.expert_weights_norm_eps > 0.0f) {
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
         } else {
-            // Avoid division by zero, clamp to smallest number representable by F16
-            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+            // Avoid division by zero, clamp to smallest number representable by F16;
+            // on Zero-Sync Super-Graph layers, Miss-Confidence Damped Renormalization prevents weak runner-ups from blowing up.
+            static const float sg_damp = [] {
+                const char * v = getenv("LLAMA_MOE_CACHE_SG_DAMP");
+                return v && *v ? std::max(0.0f, (float) atof(v)) : 0.35f;
+            }();
+            const float clamp_lo = (moe_cache != nullptr && n_tokens == 1 && moe_cache->is_supergraph(il) && sg_damp > 0.0f)
+                ? sg_damp : 6.103515625e-5f;
+            weights_sum = ggml_clamp(ctx0, weights_sum, clamp_lo, INFINITY);
         }
         cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
 
