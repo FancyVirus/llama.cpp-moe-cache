@@ -2147,6 +2147,96 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // GDN alpha gate fusion: CONT(a) -> ADD(dt) -> UNARY(SOFTPLUS) -> MUL(a_log)
+    if (node->op == GGML_OP_CONT && i + 3 < cgraph->n_nodes) {
+        const ggml_op ops[4] = { GGML_OP_CONT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
+        if (ggml_can_fuse(cgraph, i, ops, 4)) {
+            const ggml_tensor * cont_node = cgraph->nodes[i];
+            const ggml_tensor * add_node  = cgraph->nodes[i + 1];
+            const ggml_tensor * sp_node   = cgraph->nodes[i + 2];
+            ggml_tensor *       mul_node  = cgraph->nodes[i + 3];
+            if (ggml_get_unary_op(sp_node) == GGML_UNARY_OP_SOFTPLUS &&
+                sp_node->src[0] == add_node) {
+                const ggml_tensor * a_src    = cont_node->src[0];
+                const ggml_tensor * dt_src   = (add_node->src[0] == cont_node) ? add_node->src[1] :
+                                               (add_node->src[1] == cont_node) ? add_node->src[0] : nullptr;
+                const ggml_tensor * alog_src = (mul_node->src[0] == sp_node)   ? mul_node->src[1] :
+                                               (mul_node->src[1] == sp_node)   ? mul_node->src[0] : nullptr;
+                if (dt_src != nullptr && alog_src != nullptr &&
+                    a_src->type == GGML_TYPE_F32 && dt_src->type == GGML_TYPE_F32 &&
+                    alog_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 &&
+                    a_src->nb[0] == sizeof(float) && ggml_is_contiguous(dt_src) &&
+                    ggml_is_contiguous(alog_src) && ggml_is_contiguous(mul_node) &&
+                    dt_src->ne[0] == mul_node->ne[0] && dt_src->ne[1] == 1 && dt_src->ne[2] == 1 && dt_src->ne[3] == 1 &&
+                    alog_src->ne[0] == mul_node->ne[0] && alog_src->ne[1] == 1 && alog_src->ne[2] == 1 && alog_src->ne[3] == 1) {
+                    ggml_cuda_op_gdn_alpha_gate_fused(*cuda_ctx, a_src, dt_src, alog_src, mul_node);
+                    return 3;
+                }
+            }
+        }
+    }
+
+    // Gated RMSNorm fusion: RMS_NORM -> MUL(w) -> [RESHAPE(z)] -> UNARY(SILU) -> MUL
+    if (node->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes) {
+        const bool has_reshape = (i + 4 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_RESHAPE);
+        const int  silu_idx    = has_reshape ? i + 3 : i + 2;
+        const int  mul2_idx    = has_reshape ? i + 4 : i + 3;
+        const int  n_nodes     = has_reshape ? 5 : 4;
+        const ggml_op ops5[5]  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
+        const ggml_op ops4[4]  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+        if (ggml_can_fuse(cgraph, i, has_reshape ? ops5 : ops4, n_nodes)) {
+            ggml_tensor *       norm_node = cgraph->nodes[i];
+            const ggml_tensor * mul1_node = cgraph->nodes[i + 1];
+            const ggml_tensor * silu_node = cgraph->nodes[silu_idx];
+            ggml_tensor *       mul2_node = cgraph->nodes[mul2_idx];
+            if (ggml_get_unary_op(silu_node) == GGML_UNARY_OP_SILU) {
+                const ggml_tensor * x = norm_node->src[0];
+                const ggml_tensor * w = (mul1_node->src[0] == norm_node) ? mul1_node->src[1] :
+                                        (mul1_node->src[1] == norm_node) ? mul1_node->src[0] : nullptr;
+                const ggml_tensor * g = silu_node->src[0];
+                const bool wired = (mul2_node->src[0] == mul1_node && mul2_node->src[1] == silu_node) ||
+                                   (mul2_node->src[1] == mul1_node && mul2_node->src[0] == silu_node);
+                if (w != nullptr && wired &&
+                    x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                    g->type == GGML_TYPE_F32 && mul2_node->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(x) && ggml_is_contiguous(w) &&
+                    ggml_is_contiguous(g) && ggml_is_contiguous(mul2_node) &&
+                    ggml_are_same_shape(x, g) && ggml_are_same_shape(x, mul2_node) &&
+                    w->ne[0] == x->ne[0] && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1) {
+                    ggml_cuda_op_rms_norm_gated_fused(*cuda_ctx, norm_node, w, g, mul2_node);
+                    return n_nodes - 1;
+                }
+            }
+        }
+    }
+
+    // Pre-add residual + RMS_NORM + MUL dual-output fusion:
+    // res = a + b (kept alive for downstream residual); out = rms_norm(res, eps) * w.
+    if (node->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes) {
+        const ggml_op ops[3] = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        const int outputs[2] = { i, i + 2 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 3, ops, outputs, 2)) {
+            ggml_tensor * add_node  = cgraph->nodes[i];
+            ggml_tensor * norm_node = cgraph->nodes[i + 1];
+            ggml_tensor * mul_node  = cgraph->nodes[i + 2];
+            const ggml_tensor * a   = add_node->src[0];
+            const ggml_tensor * b   = add_node->src[1];
+            const ggml_tensor * w   = (mul_node->src[0] == norm_node) ? mul_node->src[1] :
+                                      (mul_node->src[1] == norm_node) ? mul_node->src[0] : nullptr;
+            if (norm_node->src[0] == add_node && w != nullptr &&
+                a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                add_node->type == GGML_TYPE_F32 && norm_node->type == GGML_TYPE_F32 &&
+                mul_node->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(a, b) && ggml_are_same_shape(a, add_node) &&
+                ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                ggml_is_contiguous(add_node) && ggml_is_contiguous(mul_node) && ggml_is_contiguous(w) &&
+                w->ne[0] == add_node->ne[0] && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1) {
+                ggml_cuda_op_add_rms_norm_mul_fused(*cuda_ctx, add_node, norm_node, mul_node);
+                return 2;
+            }
+        }
+    }
+
     // multi-(add or mul)
     if (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
         int     n_fuse = 0;
@@ -2508,6 +2598,57 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // Keep inputs alive for GDN alpha gate and gated RMSNorm fusions.
+        if (cgraph->nodes[i]->op == GGML_OP_CONT && i + 3 < cgraph->n_nodes) {
+            const ggml_op ops[4] = { GGML_OP_CONT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
+            if (ggml_can_fuse(cgraph, i, ops, 4) && ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SOFTPLUS) {
+                add_alloc_deps(i, i + 3);
+                i += 3;
+                continue;
+            }
+        }
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes) {
+            const bool has_reshape = (i + 4 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_RESHAPE);
+            const int  silu_idx    = has_reshape ? i + 3 : i + 2;
+            const int  n_nodes     = has_reshape ? 5 : 4;
+            const ggml_op ops5[5]  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
+            const ggml_op ops4[4]  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+            if (ggml_can_fuse(cgraph, i, has_reshape ? ops5 : ops4, n_nodes) &&
+                ggml_get_unary_op(cgraph->nodes[silu_idx]) == GGML_UNARY_OP_SILU) {
+                add_alloc_deps(i, i + n_nodes - 1);
+                i += n_nodes - 1;
+                continue;
+            }
+        }
+
+        // Keep inputs and dual residual output of ADD + RMS_NORM + MUL alive until MUL.
+        if (cgraph->nodes[i]->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes) {
+            const ggml_op ops[3] = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+            const int outputs[2] = { i, i + 2 };
+            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops, outputs, 2)) {
+                ggml_tensor * add_node  = cgraph->nodes[i];
+                ggml_tensor * norm_node = cgraph->nodes[i + 1];
+                ggml_tensor * mul_node  = cgraph->nodes[i + 2];
+                const ggml_tensor * a   = add_node->src[0];
+                const ggml_tensor * b   = add_node->src[1];
+                const ggml_tensor * w   = (mul_node->src[0] == norm_node) ? mul_node->src[1] :
+                                          (mul_node->src[1] == norm_node) ? mul_node->src[0] : nullptr;
+                if (norm_node->src[0] == add_node && w != nullptr &&
+                    a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                    add_node->type == GGML_TYPE_F32 && norm_node->type == GGML_TYPE_F32 &&
+                    mul_node->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(a, b) && ggml_are_same_shape(a, add_node) &&
+                    ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                    ggml_is_contiguous(add_node) && ggml_is_contiguous(mul_node) && ggml_is_contiguous(w) &&
+                    w->ne[0] == add_node->ne[0] && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1) {
+                    params->add_alloc_dep(params->user_data, add_node, mul_node);
+                    add_alloc_deps(i, i + 2);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

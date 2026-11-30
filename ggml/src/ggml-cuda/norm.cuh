@@ -18,6 +18,27 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               mul_tensor,
                                      ggml_tensor *               add_tensor);
 
+// Pre-add residual fusion: res = add_node->src[0] + add_node->src[1]; out = rms_norm(res, eps) * weight.
+// Writes BOTH add_node->data (residual) and mul_node->data (normalized output).
+void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
+                                         ggml_tensor *               add_node,
+                                         ggml_tensor *               norm_node,
+                                         ggml_tensor *               mul_node);
+
+// GDN alpha gate fusion: out = softplus(a + dt) * a_log (handles strided 4D view a directly).
+void ggml_cuda_op_gdn_alpha_gate_fused(ggml_backend_cuda_context & ctx,
+                                       const ggml_tensor *         a_src,
+                                       const ggml_tensor *         dt_src,
+                                       const ggml_tensor *         alog_src,
+                                       ggml_tensor *               dst);
+
+// Gated RMSNorm fusion: out = (rms_norm(x, eps) * w) * silu(gate).
+void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
+                                       ggml_tensor *               norm_node,
+                                       const ggml_tensor *         w_src,
+                                       const ggml_tensor *         gate_src,
+                                       ggml_tensor *               dst);
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

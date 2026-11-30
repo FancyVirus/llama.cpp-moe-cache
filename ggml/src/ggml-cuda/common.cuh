@@ -1529,6 +1529,55 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // Per-stream cache for quantized Q8_1 src1 activations in MMVQ.
+    // Eliminates redundant quantize_row_q8_1_cuda launches when consecutive
+    // MUL_MAT / MUL_MAT_ID ops share the same input tensor (e.g. Q/K/V, gate/up/router/shexp).
+    struct q8_1_cache_entry {
+        void *       buf         = nullptr;
+        size_t       buf_size    = 0;
+        const void * src_data    = nullptr;
+        size_t       src_nbytes  = 0;
+        ggml_type    src_type    = GGML_TYPE_COUNT;
+        int64_t      ne10        = 0;
+        int64_t      ne11        = 0;
+        int64_t      ne12        = 0;
+        int64_t      ne13        = 0;
+        int64_t      s11         = 0;
+        int64_t      s12         = 0;
+        int64_t      s13         = 0;
+        int64_t      ne10_padded = 0;
+        bool         valid       = false;
+    };
+    q8_1_cache_entry q8_1_cache[GGML_CUDA_MAX_STREAMS];
+
+    void invalidate_q8_1_all() {
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            q8_1_cache[s].valid = false;
+        }
+    }
+
+    void invalidate_q8_1_on_write(const ggml_tensor * dst) {
+        if (!dst || !dst->data) {
+            return;
+        }
+        auto & e = q8_1_cache[curr_stream_no];
+        if (!e.valid) {
+            return;
+        }
+        if (dst->view_src != nullptr || !ggml_is_contiguous(dst)) {
+            // Conservative: views or strided writes may span beyond ggml_nbytes(dst).
+            e.valid = false;
+            return;
+        }
+        const uintptr_t d0 = (uintptr_t) dst->data;
+        const uintptr_t d1 = d0 + ggml_nbytes(dst);
+        const uintptr_t s0 = (uintptr_t) e.src_data;
+        const uintptr_t s1 = s0 + e.src_nbytes;
+        if (d0 < s1 && s0 < d1) {
+            e.valid = false;
+        }
+    }
 };
 
 struct ggml_cuda_mm_fusion_args_host {

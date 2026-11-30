@@ -670,7 +670,6 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                     return nwarps;
                 }
                 // One row per warp (more rows per block, more loads in flight) for these types, measured on Jetson Orin Nano.
-                // Other types are faster in isolated mat-vec too, but gained at most 2 % end to end.
                 switch (type) {
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
@@ -869,23 +868,25 @@ static __global__ void mul_mat_vec_q(
     __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
     [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
 
-    if (threadIdx.y > 0) {
+    if constexpr (nwarps > 1) {
+        if (threadIdx.y > 0) {
 #pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+            for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
+                        }
                     }
                 }
             }
         }
-    }
-    __syncthreads();
-    if (threadIdx.y > 0) {
-        return;
+        __syncthreads();
+        if (threadIdx.y > 0) {
+            return;
+        }
     }
 
     dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
@@ -895,12 +896,14 @@ static __global__ void mul_mat_vec_q(
     for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
         for (int i = 0; i < rows_per_cuda_block; ++i) {
+            if constexpr (nwarps > 1) {
 #pragma unroll
-            for (int l = 0; l < nwarps-1; ++l) {
-                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
+                for (int l = 0; l < nwarps-1; ++l) {
+                    tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
+                        }
                     }
                 }
             }
@@ -1632,12 +1635,61 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    const size_t  q8_1_nbytes = (size_t) ne13 * ne12 * ne11 * ne10_padded * sizeof(block_q8_1) / QK8_1;
+    const int64_t s11_src     = src1->nb[1] / ts_src1;
+    const int64_t s12_src     = src1->nb[2] / ts_src1;
+    const int64_t s13_src     = src1->nb[3] / ts_src1;
+
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool;
+    char * src1_q8_1_ptr = nullptr;
     {
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no];
+        const bool hit = cache.valid &&
+                         cache.buf != nullptr &&
+                         cache.buf_size >= q8_1_nbytes &&
+                         cache.src_data == src1->data &&
+                         cache.src_type == src1->type &&
+                         cache.ne10 == ne10 && cache.ne11 == ne11 &&
+                         cache.ne12 == ne12 && cache.ne13 == ne13 &&
+                         cache.s11 == s11_src && cache.s12 == s12_src && cache.s13 == s13_src &&
+                         cache.ne10_padded == ne10_padded;
+        if (hit) {
+            src1_q8_1_ptr = (char *) cache.buf;
+        } else {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
+                                   (cap_status != cudaStreamCaptureStatusNone);
+            const size_t min_alloc = q8_1_nbytes > (1u << 20) ? q8_1_nbytes : (size_t)(1u << 20);
+            if (!capturing && cache.buf_size < q8_1_nbytes && q8_1_nbytes <= (16u << 20)) {
+                if (cache.buf != nullptr) {
+                    CUDA_CHECK(cudaFree(cache.buf));
+                    cache.buf      = nullptr;
+                    cache.buf_size = 0;
+                }
+                CUDA_CHECK(cudaMalloc(&cache.buf, min_alloc));
+                cache.buf_size = min_alloc;
+            }
+            if (cache.buf != nullptr && cache.buf_size >= q8_1_nbytes && ggml_is_contiguous(src1)) {
+                src1_q8_1_ptr = (char *) cache.buf;
+                quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_ptr, ne10, s11_src, s12_src, s13_src, ne10_padded, ne11, ne12, ne13, stream);
+                cache.src_data    = src1->data;
+                cache.src_nbytes  = ggml_nbytes(src1);
+                cache.src_type    = src1->type;
+                cache.ne10        = ne10;
+                cache.ne11        = ne11;
+                cache.ne12        = ne12;
+                cache.ne13        = ne13;
+                cache.s11         = s11_src;
+                cache.s12         = s12_src;
+                cache.s13         = s13_src;
+                cache.ne10_padded = ne10_padded;
+                cache.valid       = true;
+            } else {
+                src1_q8_1_pool.alloc(ctx.pool(), q8_1_nbytes);
+                src1_q8_1_ptr = src1_q8_1_pool.get();
+                quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_ptr, ne10, s11_src, s12_src, s13_src, ne10_padded, ne11, ne12, ne13, stream);
+            }
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1663,7 +1715,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_ptr, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
