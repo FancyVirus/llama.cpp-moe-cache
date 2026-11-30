@@ -1079,11 +1079,14 @@ void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
     }
 }
 
+template <bool has_beta>
 static __global__ void gdn_alpha_gate_f32(
         const float * __restrict__ a,
         const float * __restrict__ dt,
         const float * __restrict__ alog,
         float * __restrict__ dst,
+        const float * __restrict__ b,
+        float * __restrict__ beta_dst,
         const int ne0, const int ne1, const int ne2,
         const int64_t s1, const int64_t s2, const int64_t s3,
         const int n_heads, const int n_total) {
@@ -1098,8 +1101,12 @@ static __global__ void gdn_alpha_gate_f32(
     const int i2 = t2 % ne2;
     const int i3 = t2 / ne2;
     const int h  = idx % n_heads;
+    const int64_t off = i0 + i1 * s1 + i2 * s2 + i3 * s3;
 
-    const float x  = a[i0 + i1 * s1 + i2 * s2 + i3 * s3] + dt[h];
+    if constexpr (has_beta) {
+        beta_dst[idx] = 1.0f / (1.0f + expf(-b[off]));
+    }
+    const float x  = a[off] + dt[h];
     const float sp = (x > 20.0f) ? x : log1pf(expf(x));
     dst[idx] = sp * alog[h];
 }
@@ -1108,7 +1115,9 @@ void ggml_cuda_op_gdn_alpha_gate_fused(ggml_backend_cuda_context & ctx,
                                        const ggml_tensor *         a_src,
                                        const ggml_tensor *         dt_src,
                                        const ggml_tensor *         alog_src,
-                                       ggml_tensor *               dst) {
+                                       ggml_tensor *               dst,
+                                       const ggml_tensor *         b_src,
+                                       ggml_tensor *               beta_dst) {
     const int n_total = (int) ggml_nelements(dst);
     const int n_heads = (int) dst->ne[0];
     const int ne0 = (int) a_src->ne[0];
@@ -1120,12 +1129,17 @@ void ggml_cuda_op_gdn_alpha_gate_fused(ggml_backend_cuda_context & ctx,
 
     constexpr int bs = 128;
     const int nblocks = (n_total + bs - 1) / bs;
-    gdn_alpha_gate_f32<<<nblocks, bs, 0, ctx.stream()>>>(
-        (const float *) a_src->data,
-        (const float *) dt_src->data,
-        (const float *) alog_src->data,
-        (float *) dst->data,
-        ne0, ne1, ne2, s1, s2, s3, n_heads, n_total);
+    if (b_src != nullptr && beta_dst != nullptr) {
+        gdn_alpha_gate_f32<true><<<nblocks, bs, 0, ctx.stream()>>>(
+            (const float *) a_src->data, (const float *) dt_src->data, (const float *) alog_src->data, (float *) dst->data,
+            (const float *) b_src->data, (float *) beta_dst->data,
+            ne0, ne1, ne2, s1, s2, s3, n_heads, n_total);
+    } else {
+        gdn_alpha_gate_f32<false><<<nblocks, bs, 0, ctx.stream()>>>(
+            (const float *) a_src->data, (const float *) dt_src->data, (const float *) alog_src->data, (float *) dst->data,
+            nullptr, nullptr,
+            ne0, ne1, ne2, s1, s2, s3, n_heads, n_total);
+    }
 }
 
 template <int block_size, bool do_vec>
