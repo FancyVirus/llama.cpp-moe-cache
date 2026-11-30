@@ -183,8 +183,19 @@ void common_ngram_cache_draft(
         if (drafted_token == LLAMA_TOKEN_NULL) {
             drafted_token = try_draft(nc_dynamic, ngrams_cd, part_static, draft_min_sample_size_strict, draft_min_percent_strict);
         }
-        if (drafted_token == LLAMA_TOKEN_NULL) {
-            drafted_token = try_draft(nc_static, ngram_static);
+        if (drafted_token == LLAMA_TOKEN_NULL && !nc_static.empty()) {
+            // Try 3-gram static match first (higher precision), then fall back to 2-gram
+            if (inp_size + (int) draft.size() - 1 >= 3) {
+                const int ngram_start_3 = inp_size - 3 + (int) draft.size() - 1;
+                common_ngram ngram_static_3;
+                for (int j = ngram_start_3; j < ngram_start_3 + 3; ++j) {
+                    ngram_static_3.tokens[j - ngram_start_3] = get_token(inp, draft, j);
+                }
+                drafted_token = try_draft(nc_static, ngram_static_3);
+            }
+            if (drafted_token == LLAMA_TOKEN_NULL) {
+                drafted_token = try_draft(nc_static, ngram_static);
+            }
         }
 
         if (drafted_token == LLAMA_TOKEN_NULL) {

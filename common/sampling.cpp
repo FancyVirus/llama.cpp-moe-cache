@@ -129,6 +129,7 @@ struct common_sampler {
         prev.clear();
 
         llama_sampler_reset(chain);
+        rng.seed(llama_sampler_get_seed(chain) ^ 0x9e3779b9u);
     }
 
     void set_logits(struct llama_context * ctx, int idx) {

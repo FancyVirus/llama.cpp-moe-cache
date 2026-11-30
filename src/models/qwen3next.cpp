@@ -470,7 +470,8 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
     ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
     cb(gate, "gate", il);
 
-    // Expand beta immediately before gate so GDN beta+alpha dual-output fusion matches, and before q/k L2+repeat+GDN fusion
+    // Expand a before beta so beta and alpha (CONT(a)) are adjacent for GDN beta+alpha dual-output fusion
+    ggml_build_forward_expand(gf, a);
     ggml_build_forward_expand(gf, beta);
     ggml_build_forward_expand(gf, gate);
 
