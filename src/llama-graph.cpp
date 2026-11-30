@@ -2435,6 +2435,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
+    // Deterministic Cache-Aware Routing: nudge selection_probs toward VRAM-resident experts (weights still read unbiased probs)
+    if (selected_experts_in == nullptr && moe_cache != nullptr && n_tokens <= 8 && il >= 0) {
+        if (ggml_tensor * rb = moe_cache->route_bias(il); rb != nullptr && rb->ne[0] == n_expert) {
+            if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+                selection_probs = ggml_add(ctx0, selection_probs, ggml_scale_bias(ctx0, rb, 1.0f, -1.0f));
+            } else {
+                selection_probs = ggml_mul(ctx0, selection_probs, rb);
+            }
+        }
+    }
+
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
@@ -2539,7 +2550,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts, pred_next_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, weights }, selected_experts, pred_next_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2721,6 +2732,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     if (!weight_before_ffn) {
+        if (cache.renorm != nullptr) {
+            weights = ggml_mul(ctx0, weights, cache.renorm);
+        }
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
     }

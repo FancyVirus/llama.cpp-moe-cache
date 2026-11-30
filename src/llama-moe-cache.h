@@ -17,6 +17,7 @@ struct llama_moe_cache_layer {
     ggml_tensor * down_exps;
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
+    ggml_tensor * weights = nullptr; // [1, n_expert_used, n_tokens] router weights for weight-aware dynamic skip
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -24,6 +25,7 @@ struct llama_moe_cache_lookup {
     int32_t       il      = -1;
     ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
     ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+    ggml_tensor * renorm  = nullptr; // [1, 1, n_tokens] F32 surviving-weight renorm factor when dynamic skip is active
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
@@ -51,6 +53,9 @@ public:
     // i31: > 0 if cross-layer quasi-hidden-state lookahead prefetch is enabled (LLAMA_MOE_CACHE_LOOKAHEAD=K)
     int32_t lookahead_k() const;
     int32_t lookahead_dist() const;
+
+    // Deterministic Cache-Aware Routing: [n_expert] F32 GPU tensor (1 + alpha for VRAM hits, 1 for misses; nullptr when off)
+    ggml_tensor * route_bias(int32_t il) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
