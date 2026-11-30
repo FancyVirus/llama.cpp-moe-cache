@@ -3906,8 +3906,12 @@ private:
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+            const bool keep_dft_kv  = !draft.empty() &&
+                ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_KV &&
+                params_base.speculative.types.size() == 1 &&
+                params_base.speculative.types[0] == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
 
-            if (ctx_dft) {
+            if (ctx_dft && !keep_dft_kv) {
                 if (use_ckpt_dft) {
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
