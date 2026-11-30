@@ -1265,6 +1265,15 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // Pinned async CPU->GPU H2D ring + GPU-local D2D zeroing buffer for bypassed empty CPU splits
+    ggml_backend_buffer_t pinned_buf   [GGML_SCHED_MAX_BACKENDS];
+    size_t                pinned_cap   [GGML_SCHED_MAX_BACKENDS];
+    size_t                pinned_off   [GGML_SCHED_MAX_BACKENDS];
+    bool                  pinned_tried [GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_buffer_t zero_dev_buf [GGML_SCHED_MAX_BACKENDS];
+    size_t                zero_dev_cap [GGML_SCHED_MAX_BACKENDS];
+    struct ggml_tensor *  zero_skipped_tensor;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2112,6 +2121,89 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
 static int64_t g_ci_cur[GGML_SCHED_MAX_BACKENDS][4];
 static bool    g_ci_on = false;
 
+static void * ggml_sched_alloc_pinned(ggml_backend_sched_t sched, int bid, size_t nbytes) {
+    if (nbytes == 0 || nbytes > (2ULL << 20)) {
+        return NULL;
+    }
+    if (!sched->pinned_tried[bid]) {
+        sched->pinned_tried[bid] = true;
+        ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(sched->backends[bid]));
+        if (hbt != NULL) {
+            constexpr size_t cap = 16ULL << 20;
+            sched->pinned_buf[bid] = ggml_backend_buft_alloc_buffer(hbt, cap);
+            if (sched->pinned_buf[bid] != NULL) {
+                sched->pinned_cap[bid] = cap;
+                sched->pinned_off[bid] = 0;
+            }
+        }
+    }
+    if (sched->pinned_buf[bid] == NULL) {
+        return NULL;
+    }
+    const size_t pad = (nbytes + 63) & ~(size_t) 63;
+    if (sched->pinned_off[bid] + pad > sched->pinned_cap[bid]) {
+        // Rare wrap (~once every 4 tokens): sync GPU before reusing ring from offset 0
+        ggml_backend_synchronize(sched->backends[bid]);
+        sched->pinned_off[bid] = 0;
+    }
+    uint8_t * ptr = (uint8_t *) ggml_backend_buffer_get_base(sched->pinned_buf[bid]) + sched->pinned_off[bid];
+    sched->pinned_off[bid] += pad;
+    return ptr;
+}
+
+static bool ggml_sched_try_zero_d2d(ggml_backend_sched_t sched, int bid, ggml_backend_t backend, struct ggml_tensor * dst) {
+    if (!backend->iface.cpy_tensor_async || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const size_t nbytes = ggml_nbytes(dst);
+    if (nbytes == 0 || nbytes > (2ULL << 20)) {
+        return false;
+    }
+    if (sched->zero_dev_buf[bid] == NULL || sched->zero_dev_cap[bid] < nbytes) {
+        if (sched->zero_dev_buf[bid] != NULL) {
+            ggml_backend_buffer_free(sched->zero_dev_buf[bid]);
+            sched->zero_dev_buf[bid] = NULL;
+            sched->zero_dev_cap[bid] = 0;
+        }
+        const size_t cap = std::max<size_t>(nbytes, 256ULL << 10);
+        sched->zero_dev_buf[bid] = ggml_backend_buft_alloc_buffer(sched->bufts[bid], cap);
+        if (sched->zero_dev_buf[bid] == NULL) {
+            return false;
+        }
+        ggml_backend_buffer_clear(sched->zero_dev_buf[bid], 0);
+        sched->zero_dev_cap[bid] = cap;
+    }
+    struct ggml_tensor z = *dst;
+    z.buffer = sched->zero_dev_buf[bid];
+    z.data   = ggml_backend_buffer_get_base(sched->zero_dev_buf[bid]);
+    return backend->iface.cpy_tensor_async(backend, backend, &z, dst);
+}
+
+static bool ggml_sched_is_empty_moe_cpu_split(const struct ggml_backend_sched_split * split) {
+    if (split->graph.n_nodes < 2) {
+        return false;
+    }
+    const struct ggml_tensor * n0 = split->graph.nodes[0];
+    if (n0->op != GGML_OP_GET_ROWS || n0->src[0] == NULL || n0->src[0]->type != GGML_TYPE_I32 || n0->src[0]->data == NULL) {
+        return false;
+    }
+    if (strncmp(n0->src[0]->name, "moe_cache.cpu_map-", 18) != 0) {
+        return false;
+    }
+    const struct ggml_tensor * last = split->graph.nodes[split->graph.n_nodes - 1];
+    if (last->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const int32_t * m = (const int32_t *) n0->src[0]->data;
+    const int64_t ne = ggml_nelements(n0->src[0]);
+    for (int64_t i = 0; i < ne; ++i) {
+        if (m[i] != -1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
     int64_t ci_t = g_ci_on ? ggml_time_us() : 0;
@@ -2164,7 +2256,33 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
+    if (input == sched->zero_skipped_tensor && !ggml_backend_buffer_is_host(input_cpy->buffer)) {
+        if (ggml_sched_try_zero_d2d(sched, split_backend_id, split_backend, input_cpy)) {
+            sched->zero_skipped_tensor = NULL;
+            ci_lap(3);
+            return;
+        }
+        // Fallback: zero host buffer before normal copy
+        memset(input->data, 0, ggml_nbytes(input));
+        sched->zero_skipped_tensor = NULL;
+    }
+    static const bool pinned_h2d_on = [] {
+        const char * v = getenv("GGML_SCHED_PINNED_H2D");
+        return v == NULL || atoi(v) != 0;
+    }();
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+        if (pinned_h2d_on && ggml_backend_buffer_is_host(input->buffer) && !ggml_backend_buffer_is_host(input_cpy->buffer) &&
+            ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) && split_backend->iface.set_tensor_async != NULL) {
+            const size_t nbytes = ggml_nbytes(input);
+            void * pinned = ggml_sched_alloc_pinned(sched, split_backend_id, nbytes);
+            if (pinned != NULL) {
+                ggml_backend_synchronize(input_backend);
+                memcpy(pinned, input->data, nbytes);
+                ggml_backend_tensor_set_async(split_backend, input_cpy, pinned, 0, nbytes);
+                ci_lap(3);
+                return;
+            }
+        }
         ggml_backend_synchronize(input_backend);
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
@@ -2293,6 +2411,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     int prev_backend_id = -1;
 
     const bool timing = ggml_sched_timing();
+    sched->zero_skipped_tensor = NULL;
     ggml_sched_timers cur;
     g_ci_on = timing;
     if (timing) {
@@ -2350,11 +2469,20 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         lap(cur.wcopy[kind]);
 
         if (!sched->callback_eval) {
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
-            if (ec != GGML_STATUS_SUCCESS) {
-                return ec;
+            static const bool zero_bypass_on = [] {
+                const char * v = getenv("GGML_SCHED_ZERO_BYPASS");
+                return v == NULL || atoi(v) != 0;
+            }();
+            if (zero_bypass_on && kind == 0 && ggml_sched_is_empty_moe_cpu_split(split)) {
+                sched->zero_skipped_tensor = split->graph.nodes[split->graph.n_nodes - 1];
+                lap(cur.comp[kind]);
+            } else {
+                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+                if (ec != GGML_STATUS_SUCCESS) {
+                    return ec;
+                }
+                lap(cur.comp[kind]);
             }
-            lap(cur.comp[kind]);
         } else {
             // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
@@ -2518,6 +2646,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->events[b][c]);
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
+        if (sched->pinned_buf[b] != NULL) {
+            ggml_backend_buffer_free(sched->pinned_buf[b]);
+        }
+        if (sched->zero_dev_buf[b] != NULL) {
+            ggml_backend_buffer_free(sched->zero_dev_buf[b]);
+        }
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
