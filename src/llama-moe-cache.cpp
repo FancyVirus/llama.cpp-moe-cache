@@ -584,13 +584,39 @@ struct llama_moe_cache::impl {
     // i31: cross-layer quasi-hidden-state lookahead prefetch (100% lossless, prefetch-only)
     const int32_t lookahead_k    = [] { const char * v = getenv("LLAMA_MOE_CACHE_LOOKAHEAD"); return v ? std::max(0, std::min(64, atoi(v))) : 0; }();
     const int32_t lookahead_dist = [] { const char * v = getenv("LLAMA_MOE_CACHE_LOOKAHEAD_DIST"); return v ? std::max(1, std::min(3, atoi(v))) : 1; }();
-    // Zero-Sync Pure-VRAM Middle-Layer Super-Graph: LLAMA_MOE_CACHE_SUPERGRAPH_EDGE=E
-    // 0 = off; >0 = protect edge layers [0..E-1] and [n_layer-E..n_layer-1], middle layers run zero-sync on GPU; -1 = all layers zero-sync.
-    const int32_t supergraph_edge  = [] { const char * v = getenv("LLAMA_MOE_CACHE_SUPERGRAPH_EDGE"); return v && *v ? atoi(v) : 0; }();
+    // Zero-Sync Pure-VRAM Middle-Layer Super-Graph: LLAMA_MOE_CACHE_SUPERGRAPH_EDGE=E or "E_lo,E_hi" (-1 = all layers)
+    const int32_t supergraph_edge_lo = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SUPERGRAPH_EDGE");
+        return v && *v ? atoi(v) : 0;
+    }();
+    const int32_t supergraph_edge_hi = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SUPERGRAPH_EDGE");
+        if (!v || !*v) { return 0; }
+        const char * c = strchr(v, ',');
+        return c ? atoi(c + 1) : atoi(v);
+    }();
+    const int32_t supergraph_protect_gqa = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_PROTECT_GQA");
+        return v && *v ? std::max(0, atoi(v)) : 0;
+    }();
+    const int64_t supergraph_max_tok = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_MAX_TOK");
+        return v && *v ? std::max<int64_t>(1, (int64_t) atoi(v)) : 8;
+    }();
+    const int64_t sg_refresh_n = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_REFRESH");
+        return v && *v ? std::max<int64_t>(0, (int64_t) atoi(v)) : 0;
+    }();
+    const int64_t sg_refresh_first = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_REFRESH_FIRST");
+        return v && *v ? std::max<int64_t>(1, (int64_t) atoi(v)) : 4;
+    }();
+    int64_t sg_decode_step = 0;
+    bool    sg_refresh_active = false;
+    std::vector<uint8_t> sg_mask;
     bool is_supergraph_layer(int32_t il) const {
-        if (supergraph_edge == 0 || il < 0 || il >= (int32_t) layers.size()) { return false; }
-        if (supergraph_edge < 0) { return true; }
-        return il >= supergraph_edge && il < (int32_t) layers.size() - supergraph_edge;
+        if (il < 0 || il >= (int32_t) sg_mask.size()) { return false; }
+        return sg_mask[il] != 0;
     }
     // Deterministic Cache-Aware Routing (near-lossless): LLAMA_MOE_CACHE_ROUTE_BIAS=alpha (e.g. 0.05..1.00)
     const float   route_bias_alpha = [] { const char * v = getenv("LLAMA_MOE_CACHE_ROUTE_BIAS"); return v && *v ? std::max(0.0f, (float) atof(v)) : 0.0f; }();
@@ -1199,6 +1225,26 @@ struct llama_moe_cache::impl {
 
         n_expert_model = (int32_t) model.hparams.n_expert;
         prof.assign((size_t) model.layers.size()*n_expert_model, 0);
+        sg_mask.assign(model.layers.size(), 0);
+        if (supergraph_edge_lo != 0 || supergraph_edge_hi != 0) {
+            const int32_t nl = (int32_t) model.layers.size();
+            for (int32_t il = 0; il < nl; ++il) {
+                if (supergraph_edge_lo < 0) {
+                    sg_mask[il] = 1;
+                } else if (il >= supergraph_edge_lo && il < nl - supergraph_edge_hi) {
+                    sg_mask[il] = 1;
+                }
+            }
+            if (supergraph_protect_gqa > 0) {
+                int32_t rem = supergraph_protect_gqa;
+                for (int32_t il = nl - 1; il >= 0 && rem > 0; --il) {
+                    if (!model.hparams.is_recr((uint32_t) il)) {
+                        sg_mask[il] = 0;
+                        rem--;
+                    }
+                }
+            }
+        }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
         // looped architectures give their extra passes their own layer entries that point at the same expert tensors:
@@ -1337,7 +1383,7 @@ struct llama_moe_cache::impl {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
             double group_frac = (double) g.host_bytes / d.host_bytes;
-            if (sg_share > 0.0 && supergraph_edge > 0) {
+            if (sg_share > 0.0) {
                 size_t sg_bytes = 0, edge_bytes = 0;
                 for (const group & o : groups) {
                     if (o.id == g.id) {
@@ -1801,7 +1847,7 @@ struct llama_moe_cache::impl {
             bytes_ram += sz;
         }
         llama_prefetch(std::move(mr));
-        if (route_bias_alpha > 0.0f || supergraph_edge != 0) {
+        if (route_bias_alpha > 0.0f || supergraph_edge_lo != 0 || supergraph_edge_hi != 0) {
             for (const group & g : groups) {
                 for (int32_t il : g.layers) {
                     sync_route_bias(il);
@@ -2031,7 +2077,7 @@ struct llama_moe_cache::impl {
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
         // Super-Graph layers use full admission (share_q = 0) during prompt eval so prompt topic experts populate VRAM before decode
-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots && !(l.slot_map_dev != nullptr && n_tok > 1) ? cpu_share_q : 0;
+        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots && l.slot_map_dev == nullptr ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
@@ -2220,7 +2266,7 @@ struct llama_moe_cache::impl {
         std::vector<std::pair<uint8_t *, llama_memory_range>> stage_job;
         std::shared_ptr<std::atomic<bool>> stage_done;
         std::atomic<int> * stage_out = nullptr;
-        if (defer_sel && n_tok <= 8 && has_cpu && to_worker && !direct && !fills.empty() &&
+        if (defer_sel && n_tok <= 8 && has_cpu && to_worker && !direct && !fills.empty() && l.slot_map_dev == nullptr &&
                 g.id < (int) dstages.size() && dstages[g.id]) {
             defer_stage & ds = *dstages[g.id];
             const int h = (int) (tok_gen & 1);
@@ -2738,11 +2784,36 @@ ggml_tensor * llama_moe_cache::route_bias(int32_t il) const {
     if (il < 0 || il >= (int32_t) pimpl->layers.size()) {
         return nullptr;
     }
+    // During SG_REFRESH, route SG layers 100% unbiased so true domain experts are discovered and admitted
+    if (pimpl->sg_refresh_active && pimpl->layers[il].slot_map_dev != nullptr) {
+        return nullptr;
+    }
     return pimpl->layers[il].route_bias;
 }
 
 bool llama_moe_cache::is_supergraph(int32_t il) const {
-    return pimpl->is_supergraph_layer(il);
+    return !pimpl->sg_refresh_active && pimpl->is_supergraph_layer(il);
+}
+
+int64_t llama_moe_cache::supergraph_max_tok() const {
+    return pimpl->supergraph_max_tok;
+}
+
+bool llama_moe_cache::begin_decode_step(int64_t n_tokens) {
+    if (pimpl->sg_refresh_n <= 0 || (pimpl->supergraph_edge_lo == 0 && pimpl->supergraph_edge_hi == 0)) {
+        return false;
+    }
+    const bool prev = pimpl->sg_refresh_active;
+    if (n_tokens > pimpl->supergraph_max_tok) {
+        pimpl->sg_decode_step    = 0;
+        pimpl->sg_refresh_active = false;
+    } else {
+        pimpl->sg_decode_step += n_tokens;
+        const int64_t step = pimpl->sg_decode_step;
+        pimpl->sg_refresh_active = (step == pimpl->sg_refresh_first) ||
+            (step > pimpl->sg_refresh_first && (step % pimpl->sg_refresh_n) < n_tokens);
+    }
+    return pimpl->sg_refresh_active != prev;
 }
 
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * pred_next_experts) const {
@@ -2770,7 +2841,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
 
-    ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
+    const bool sg_refresh_layer = pimpl->sg_refresh_active && il >= 0 && il < (int32_t) pimpl->layers.size() && pimpl->layers[il].slot_map_dev != nullptr;
+    ggml_tensor * cpu_map  = (cpu_part && !sg_refresh_layer) ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
         return {};
@@ -2798,9 +2870,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
-    // Zero-Sync Pure-VRAM Super-Graph: for protected middle layers on single-token decode (n_tokens == 1),
+    // Zero-Sync Pure-VRAM Super-Graph: for protected middle layers on decode / speculative verify (n_tokens <= supergraph_max_tok),
     // read GPU-resident slot_map_dev directly with no host-weight split, no copy() callback, and no CPU split.
-    if (selected_experts->ne[1] == 1 && pimpl->layers[il].slot_map_dev != nullptr) {
+    if (!pimpl->sg_refresh_active && selected_experts->ne[1] <= pimpl->supergraph_max_tok && pimpl->layers[il].slot_map_dev != nullptr) {
         ggml_tensor * slots = ggml_get_rows(ctx0, pimpl->layers[il].slot_map_dev, ids);
         if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
             return {};

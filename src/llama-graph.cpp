@@ -2399,7 +2399,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const char * v = getenv("LLAMA_MOE_CACHE_SG_TOPK");
         return v && *v ? (int64_t) atoi(v) : 0;
     }();
-    if (selected_experts_in == nullptr && moe_cache != nullptr && n_tokens == 1 && il >= 0 &&
+    if (selected_experts_in == nullptr && moe_cache != nullptr && n_tokens <= moe_cache->supergraph_max_tok() && il >= 0 &&
             moe_cache->is_supergraph(il) && sg_topk > 0 && sg_topk < n_expert_used) {
         n_expert_used = sg_topk;
     }
@@ -2487,7 +2487,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // Deterministic Cache-Aware Routing: nudge selection_probs toward VRAM-resident experts (weights still read unbiased probs)
     if (selected_experts_in == nullptr && moe_cache != nullptr && il >= 0 &&
-            (n_tokens == 1 || (n_tokens <= 8 && !moe_cache->is_supergraph(il)))) {
+            n_tokens <= (moe_cache->is_supergraph(il) ? moe_cache->supergraph_max_tok() : 8)) {
         if (ggml_tensor * rb = moe_cache->route_bias(il); rb != nullptr && rb->ne[0] == n_expert) {
             if (moe_cache->is_supergraph(il)) {
                 // Additive {0.0f, -1.0f} mask preserves ggml_cuda_topk_moe_fusion
@@ -2546,7 +2546,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 const char * v = getenv("LLAMA_MOE_CACHE_SG_DAMP");
                 return v && *v ? std::max(0.0f, (float) atof(v)) : 0.35f;
             }();
-            const float clamp_lo = (moe_cache != nullptr && n_tokens == 1 && moe_cache->is_supergraph(il) && sg_damp > 0.0f)
+            const float clamp_lo = (moe_cache != nullptr && n_tokens <= moe_cache->supergraph_max_tok() && moe_cache->is_supergraph(il) && sg_damp > 0.0f)
                 ? sg_damp : 6.103515625e-5f;
             weights_sum = ggml_clamp(ctx0, weights_sum, clamp_lo, INFINITY);
         }
@@ -2589,7 +2589,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const int32_t d_la = moe_cache->lookahead_dist();
         const int32_t nl   = il + d_la;
         ggml_tensor * next_gate = (k_la > 0 && nl < (int32_t) model.layers.size() &&
-                !(n_tokens == 1 && moe_cache->is_supergraph(nl))) ? model.layers[nl].ffn_gate_inp : nullptr;
+                !(n_tokens <= moe_cache->supergraph_max_tok() && moe_cache->is_supergraph(nl))) ? model.layers[nl].ffn_gate_inp : nullptr;
         if (next_gate != nullptr && next_gate->buffer == gate_inp->buffer &&
                 next_gate->ne[0] == cur->ne[0] && next_gate->ne[1] == n_expert) {
             ggml_tensor * pred_logits = ggml_mul_mat(ctx0, next_gate, cur); // [n_expert, n_tokens]
