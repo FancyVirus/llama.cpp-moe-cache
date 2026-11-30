@@ -2307,17 +2307,30 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 if (unwrap_l2_rep(gdn->src[0], q_base, q_eps) &&
                     unwrap_l2_rep(gdn->src[1], k_base, k_eps) &&
                     q_eps > 0.0f && fabsf(q_eps - k_eps) <= 1e-9f &&
-                    ggml_are_same_shape(q_base, k_base) && ggml_are_same_stride(q_base, k_base) &&
-                    (gdn_idx - i == 10)) {
-                    ggml_cuda_gated_delta_net_fused_cache cache;
-                    const int cache_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, gdn_idx, cache);
-                    if (cache_skip > 0) {
-                        cache.q_override        = q_base;
-                        cache.k_override        = k_base;
-                        cache.l2_eps            = q_eps;
-                        cache.repeat_interleave = true;
-                        ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, gdn, cache);
-                        return (gdn_idx - i) + cache_skip;
+                    ggml_are_same_shape(q_base, k_base) && ggml_are_same_stride(q_base, k_base)) {
+                    // Verify every node in [i, gdn_idx) is either in the q/k chain or a pure VIEW/RESHAPE noop
+                    bool all_safe = true;
+                    for (int k = i; k < gdn_idx; ++k) {
+                        const ggml_op op = cgraph->nodes[k]->op;
+                        if (op == GGML_OP_VIEW || op == GGML_OP_RESHAPE) { continue; }
+                        const ggml_tensor * t = cgraph->nodes[k];
+                        const ggml_tensor * qt = gdn->src[0];
+                        const ggml_tensor * kt = gdn->src[1];
+                        const bool in_q = (t == qt || t == qt->src[0] || t == qt->src[0]->src[0] || t == qt->src[0]->src[0]->src[0] || t == qt->src[0]->src[0]->src[0]->src[0]);
+                        const bool in_k = (t == kt || t == kt->src[0] || t == kt->src[0]->src[0] || t == kt->src[0]->src[0]->src[0] || t == kt->src[0]->src[0]->src[0]->src[0]);
+                        if (!in_q && !in_k) { all_safe = false; break; }
+                    }
+                    if (all_safe) {
+                        ggml_cuda_gated_delta_net_fused_cache cache;
+                        const int cache_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, gdn_idx, cache);
+                        if (cache_skip > 0) {
+                            cache.q_override        = q_base;
+                            cache.k_override        = k_base;
+                            cache.l2_eps            = q_eps;
+                            cache.repeat_interleave = true;
+                            ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, gdn, cache);
+                            return (gdn_idx - i) + cache_skip;
+                        }
                     }
                 }
             }
@@ -2777,11 +2790,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
 
         // Keep inputs alive for pre-delta L2_NORM + REPEAT + GATED_DELTA_NET fusion.
-        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 10 < cgraph->n_nodes &&
-            cgraph->nodes[i + 10]->op == GGML_OP_GATED_DELTA_NET) {
-            add_alloc_deps(i, i + 10);
-            i += 10;
-            continue;
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM) {
+            int gdn_idx = -1;
+            for (int j = i + 1; j < cgraph->n_nodes && j <= i + 14; ++j) {
+                const ggml_op op = cgraph->nodes[j]->op;
+                if (op == GGML_OP_GATED_DELTA_NET) { gdn_idx = j; break; }
+                if (op != GGML_OP_RMS_NORM && op != GGML_OP_SCALE && op != GGML_OP_REPEAT &&
+                    op != GGML_OP_RESHAPE && op != GGML_OP_VIEW) { break; }
+            }
+            if (gdn_idx > i) {
+                add_alloc_deps(i, gdn_idx);
+                i = gdn_idx;
+                continue;
+            }
         }
 
         // Keep inputs alive for GDN alpha gate and gated RMSNorm fusions.
