@@ -335,12 +335,11 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         // skip tokens already present in ctx_dft's KV cache from the immediately preceding draft() call
         // (avoids redundant re-eval and prevents n_tokens > 1 from thrashing ctx_dft's n_tokens == 1 CUDA graph)
         batch.clear();
-        const auto * mem_dft = llama_get_memory(ctx_dft);
+        auto * mem_dft = llama_get_memory(ctx_dft);
         const int32_t n_tokens = batch_in.size();
         for (int32_t k = 0; k < n_tokens; ++k) {
             const auto & t = batch_in.tokens[k];
-            if (t.seq_id.size() == 1 && mem_dft != nullptr &&
-                    t.pos[0] <= llama_memory_seq_pos_max(mem_dft, t.seq_id[0])) {
+            if (mem_dft != nullptr && t.pos[0] <= llama_memory_seq_pos_max(mem_dft, t.seq_id)) {
                 continue;
             }
             const bool output = k == n_tokens - 1;
