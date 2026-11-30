@@ -2768,12 +2768,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     struct seq_info {
         size_t cache_size = 0; // number of tokens in n-gram cache
 
-        float    ema_acc        = 0.0f; // online EMA of accepted draft tokens per verify step
-        uint32_t miss_streak    = 0;    // consecutive 0-accept verifications
-        uint32_t hit_streak     = 0;    // consecutive >0-accept verifications
-        uint32_t cooldown_steps = 0;    // 1-token decode steps before next cold probe
-        uint32_t cooldown_len   = 16;   // backs off 16 -> 32 -> 48 on repeated 0-accept probes
-        uint16_t cur_n_draft    = 1;    // AIMD draft length: cold-starts at 1, ramps 1->2->3->4
+        float    ema_acc        = 0.50f; // warm neutral prior
+        uint32_t miss_streak    = 0;     // consecutive 0-accept verifications
+        uint32_t hit_streak     = 0;     // consecutive >0-accept verifications
+        uint32_t cooldown_steps = 0;     // 1-token decode steps before next cold probe
+        uint32_t cooldown_len   = 8;     // backs off 8 -> 16 -> 24 on repeated 0-accept probes
+        uint16_t cur_n_draft    = 2;     // start at 2 so 80-tok prompts ramp immediately
         uint16_t last_drafted   = 0;
 
         common_ngram_cache ngram_cache_context;
@@ -2852,13 +2852,17 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
         auto & sinfo = sinfos[seq_id];
+        // Merge completed request's context n-grams into in-memory session dynamic cache (capped at 64k keys)
+        if (!sinfo.ngram_cache_context.empty() && sinfo.ngram_cache_dynamic.size() < 65536) {
+            common_ngram_cache_merge(sinfo.ngram_cache_dynamic, sinfo.ngram_cache_context);
+        }
         sinfo.cache_size     = 0;
-        sinfo.ema_acc        = 0.0f;
+        sinfo.ema_acc        = 0.50f;
         sinfo.miss_streak    = 0;
         sinfo.hit_streak     = 0;
         sinfo.cooldown_steps = 0;
-        sinfo.cooldown_len   = 16;
-        sinfo.cur_n_draft    = 1;
+        sinfo.cooldown_len   = 8;
+        sinfo.cur_n_draft    = std::min<uint16_t>(2, n_draft);
         sinfo.last_drafted   = 0;
         sinfo.ngram_cache_context.clear();
     }
@@ -2939,26 +2943,26 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         if (n_accepted > 0) {
             sinfo.miss_streak = 0;
             sinfo.hit_streak++;
-            if (n_accepted >= sinfo.last_drafted || sinfo.ema_acc >= 1.20f) {
+            if (n_accepted >= sinfo.last_drafted) {
+                sinfo.cur_n_draft = std::min<uint16_t>(sinfo.cur_n_draft + 2, n_draft);
+            } else if (sinfo.ema_acc >= 1.00f || sinfo.cur_n_draft == 1) {
                 sinfo.cur_n_draft = std::min<uint16_t>(sinfo.cur_n_draft + 1, n_draft);
-            } else if (sinfo.cur_n_draft == 1) {
-                sinfo.cur_n_draft = std::min<uint16_t>(2, n_draft);
             }
             if (n_accepted >= 2 || sinfo.hit_streak >= 2) {
-                sinfo.cooldown_len = 16;
+                sinfo.cooldown_len = 8;
             } else {
-                sinfo.cooldown_len = std::max<uint32_t>(16u, sinfo.cooldown_len / 2);
+                sinfo.cooldown_len = std::max<uint32_t>(8u, sinfo.cooldown_len / 2);
             }
         } else {
             sinfo.hit_streak = 0;
             sinfo.miss_streak++;
-            sinfo.cur_n_draft = std::max<uint16_t>(1, sinfo.cur_n_draft / 2);
-            const uint32_t miss_limit = (sinfo.ema_acc < 0.35f)
-                ? (sinfo.cooldown_len > 16 ? 1u : 2u)
+            sinfo.cur_n_draft = std::max<uint16_t>(1, sinfo.cur_n_draft - 1);
+            const uint32_t miss_limit = (sinfo.ema_acc < 0.25f)
+                ? (sinfo.cooldown_len >= 16 ? 2u : 3u)
                 : 3u;
             if (sinfo.miss_streak >= miss_limit) {
                 sinfo.cooldown_steps = sinfo.cooldown_len;
-                sinfo.cooldown_len   = std::min<uint32_t>(sinfo.cooldown_len + 16, 48);
+                sinfo.cooldown_len   = std::min<uint32_t>(sinfo.cooldown_len + 8, 24);
                 sinfo.miss_streak    = 0;
                 sinfo.cur_n_draft    = 1;
             }

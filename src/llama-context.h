@@ -404,9 +404,9 @@ private:
 
     ggml_backend_sched_ptr sched;
 
-    // Lazy per-bucket schedulers for small decode/verify batches (n_tokens = 1..4) so 1 <-> 2..4
+    // Lazy per-bucket schedulers for small decode/verify batches (n_tokens = 1..5) so 1 <-> 2..5
     // speculative transitions never trigger sched_reset / build_graph / alloc_graph / CUDA graph recapture.
-    static constexpr size_t N_SCHED_SMALL = 5;
+    static constexpr size_t N_SCHED_SMALL = 6;
     std::array<ggml_backend_sched_ptr, N_SCHED_SMALL> sched_small;
     std::array<bool, N_SCHED_SMALL> sched_small_active = {};
     ggml_backend_sched_t sched_cur = nullptr;

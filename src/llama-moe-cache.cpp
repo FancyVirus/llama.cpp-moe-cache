@@ -388,6 +388,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * renorm_dev  = nullptr; // [1, 1, 8] F32 GPU tensor for surviving-weight renormalization
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
         ggml_tensor * slot_map_dev = nullptr; // [1, n_expert] I32 GPU-resident slot map for Zero-Sync Pure-VRAM Super-Graph
+        std::vector<int32_t> slot_map_dev_shadow; // dirty-check shadow so unchanged layers skip redundant H2D flush
         ggml_tensor * sg_logits_dev = nullptr; // [n_expert, 1] F32 view into group.sg_logits_bank for async refresh
     };
 
@@ -641,7 +642,7 @@ struct llama_moe_cache::impl {
     size_t                 sg_commit_pos = 0;
     const size_t           sg_commit_max = [] {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_COMMIT_MAX");
-        return v && *v ? (size_t) std::max(1, atoi(v)) : (size_t) 4;
+        return v && *v ? (size_t) std::max(0, atoi(v)) : (size_t) 0;
     }();
     ggml_backend_buffer_ptr sg_ctrl_pinned;
     std::vector<std::vector<int32_t>> sg_hits;
@@ -1957,8 +1958,12 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_set_async(backend(il), l.route_bias, rb, 0, ggml_nbytes(l.route_bias));
         }
         if (sg) {
-            // Always flush slot_map_dev (2 KiB) so re-admitted experts with changed slot indices never read stale slots
-            ggml_backend_tensor_set_async(backend(il), l.slot_map_dev, slots, 0, ggml_nbytes(l.slot_map_dev));
+            // Dirty-only flush of slot_map_dev (2 KiB) so unchanged layers skip redundant H2D copies
+            const size_t nb = ggml_nbytes(l.slot_map_dev);
+            if (l.slot_map_dev_shadow.size() != ne || std::memcmp(l.slot_map_dev_shadow.data(), slots, nb) != 0) {
+                l.slot_map_dev_shadow.assign(slots, slots + ne);
+                ggml_backend_tensor_set_async(backend(il), l.slot_map_dev, slots, 0, nb);
+            }
         }
     }
 
@@ -3135,25 +3140,25 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
         // Edge-only step==1 seed (preserves 28/29 hard quiz without evicting prompt-warmed middle layers on code),
         // then zero-graph-flip paced async refresh for step >= 2
         pimpl->sg_decode_step += n_tokens;
-        if (pimpl->sg_decode_step == 1 && (pimpl->sg_refresh_edge_n > 0 || pimpl->sg_refresh_n > 0)) {
-            pimpl->sg_refresh_mode = 1;
+        if (pimpl->sg_decode_step == 1 && pimpl->sg_refresh_n > 0) {
+            pimpl->sg_refresh_mode = 2;
             return pimpl->sg_refresh_mode != prev;
         }
         pimpl->sg_refresh_mode = 0;
 
-        // 1. Paced commit of background-staged misses into VRAM (<= sg_commit_max experts/step to avoid PCIe Gen3 x4 stalls)
+        // 1. Commit background-staged misses into VRAM (default sg_commit_max=0 commits all in one shot)
         if (pimpl->sg_stage_done && pimpl->sg_stage_done->load(std::memory_order_acquire)) {
             std::vector<moe_cache_lru::fill> fills, cpu;
             size_t n_hit = 0;
             std::vector<bool> group_touched(pimpl->groups.size(), false);
             size_t idx = pimpl->sg_commit_pos;
             size_t committed = 0;
-            while (idx < pimpl->sg_pend.size() && committed < pimpl->sg_commit_max) {
+            while (idx < pimpl->sg_pend.size() && (pimpl->sg_commit_max == 0 || committed < pimpl->sg_commit_max)) {
                 const int32_t il = pimpl->sg_pend[idx].il;
                 size_t j = idx;
                 std::vector<int32_t> plan_ids;
                 while (j < pimpl->sg_pend.size() && pimpl->sg_pend[j].il == il &&
-                       (committed + (j - idx) < pimpl->sg_commit_max || j == idx)) {
+                       (pimpl->sg_commit_max == 0 || committed + (j - idx) < pimpl->sg_commit_max || j == idx)) {
                     plan_ids.push_back(pimpl->sg_pend[j].e);
                     ++j;
                 }
@@ -3223,7 +3228,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             std::vector<bool> dev_synced(pimpl->devices.size(), false);
             for (int pass = 0; pass < 2; ++pass) {
                 if (pass == 1 && (mode == 1 || sg_refresh_edge_only_enabled())) { break; }
-                const size_t pass_cap = (pass == 0 && mode == 2 && !sg_refresh_edge_only_enabled()) ? (stage_cap / 2) : stage_cap;
+                const size_t pass_cap = stage_cap;
                 for (auto & g : pimpl->groups) {
                     if (g.sg_logits_bank == nullptr) { continue; }
                     if (pass == 0 && !dev_synced[g.id]) {
