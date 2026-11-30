@@ -58,8 +58,8 @@ static llama_token get_token(const std::vector<llama_token> & inp, const std::ve
 
 // If sample size or percentage are below these thresholds the draft is aborted early:
 // Suppress noisy 1-gram and coin-flip 2-gram drafts so speculative verify never dips below 1-tok baseline.
-constexpr int    draft_min_sample_size_lax[LLAMA_NGRAM_MAX] = {999,  3,  1,  1};
-constexpr int        draft_min_percent_lax[LLAMA_NGRAM_MAX] = { 95, 70, 55, 50};
+constexpr int    draft_min_sample_size_lax[LLAMA_NGRAM_MAX] = {999,  4,  1,  1};
+constexpr int        draft_min_percent_lax[LLAMA_NGRAM_MAX] = { 95, 75, 55, 50};
 constexpr int draft_min_sample_size_strict[LLAMA_NGRAM_MAX] = { 4,  3,  2,  2};
 constexpr int     draft_min_percent_strict[LLAMA_NGRAM_MAX] = {75, 66, 66, 66};
 
@@ -168,8 +168,10 @@ void common_ngram_cache_draft(
         const common_ngram_cache_part & part_static = part_static_it != nc_static.end() ? part_static_it->second : part_static_empty;
 
         // cd = context + dynamic
+        // On chained draft positions (draft.size() > 1), require >= 3-gram precision so weak 2-grams don't extend chains
+        const int eff_min = (draft.size() > 1) ? std::max(ngram_min, 3) : ngram_min;
         std::vector<common_ngram> ngrams_cd;
-        for (int ngram_size_cd = ngram_min; ngram_size_cd <= ngram_max; ++ngram_size_cd) {
+        for (int ngram_size_cd = eff_min; ngram_size_cd <= ngram_max; ++ngram_size_cd) {
             const int ngram_start_cd = inp_size-ngram_size_cd + draft.size()-1;
             common_ngram ngram_cd;
             for (int j = ngram_start_cd; j < ngram_start_cd + ngram_size_cd; ++j) {
@@ -177,14 +179,15 @@ void common_ngram_cache_draft(
             }
             ngrams_cd.push_back(ngram_cd);
         }
+        const int thresh_off = eff_min - ngram_min;
         if (drafted_token == LLAMA_TOKEN_NULL) {
-            drafted_token = try_draft(nc_context, ngrams_cd, part_static, draft_min_sample_size_lax, draft_min_percent_lax);
+            drafted_token = try_draft(nc_context, ngrams_cd, part_static, draft_min_sample_size_lax + thresh_off, draft_min_percent_lax + thresh_off);
         }
         if (drafted_token == LLAMA_TOKEN_NULL) {
-            drafted_token = try_draft(nc_dynamic, ngrams_cd, part_static, draft_min_sample_size_strict, draft_min_percent_strict);
+            drafted_token = try_draft(nc_dynamic, ngrams_cd, part_static, draft_min_sample_size_strict + thresh_off, draft_min_percent_strict + thresh_off);
         }
         if (drafted_token == LLAMA_TOKEN_NULL && !nc_static.empty()) {
-            // Try 3-gram static match first (higher precision), then fall back to 2-gram
+            // 3-gram-only static match (no noisy 2-gram static fallback)
             if (inp_size + (int) draft.size() - 1 >= 3) {
                 const int ngram_start_3 = inp_size - 3 + (int) draft.size() - 1;
                 common_ngram ngram_static_3;
@@ -192,9 +195,6 @@ void common_ngram_cache_draft(
                     ngram_static_3.tokens[j - ngram_start_3] = get_token(inp, draft, j);
                 }
                 drafted_token = try_draft(nc_static, ngram_static_3);
-            }
-            if (drafted_token == LLAMA_TOKEN_NULL && draft.size() == 1) {
-                drafted_token = try_draft(nc_static, ngram_static);
             }
         }
 

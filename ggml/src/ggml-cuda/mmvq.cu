@@ -748,7 +748,7 @@ static __global__ void mul_mat_vec_q(
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
 
-    if constexpr (!has_fusion && ncols_dst == 1) {
+    if constexpr (!has_fusion && ncols_dst <= 4) {
         if (fusion.multi_n > 1) {
             int m = 0;
 #pragma unroll
@@ -1234,7 +1234,7 @@ static void mul_mat_vec_q_switch_fusion(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
                             fusion.moe_weights != nullptr;
-    if constexpr (c_ncols_dst == 1) {
+    if constexpr (c_ncols_dst <= 4) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
             ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
@@ -1245,7 +1245,7 @@ static void mul_mat_vec_q_switch_fusion(
         }
     }
 
-    GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+    GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst<=4");
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
     ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
@@ -1388,6 +1388,21 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
+    const auto prepare_multi = [&](int ncols_c, int small_k_c, bool halve_iters_c,
+                                   ggml_cuda_mm_fusion_args_device & fusion_launch, dim3 & block_nums) {
+        if (fusion_launch.multi_n > 1) {
+            const int nwarps = calc_nwarps(type, ncols_c, table_id, small_k_c, halve_iters_c);
+            const int rpb    = calc_rows_per_block(type, ncols_c, table_id, small_k_c, nwarps);
+            uint32_t total_blocks = 0;
+            for (int k = 0; k < fusion_launch.multi_n; ++k) {
+                fusion_launch.multi_block_off[k] = total_blocks;
+                total_blocks += (fusion_launch.multi_nrows[k] + rpb - 1) / rpb;
+            }
+            fusion_launch.multi_block_off[fusion_launch.multi_n] = total_blocks;
+            block_nums.x = total_blocks;
+        }
+    };
+
     switch (ncols_dst) {
         case 1: {
             // static, else MSVC lambda capture breaks the constexpr uses below
@@ -1406,17 +1421,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 ggml_cuda_mm_fusion_args_device fusion_launch = fusion;
                 std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
                                                                       nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
-                if (fusion_launch.multi_n > 1) {
-                    const int nwarps = calc_nwarps(type, c_ncols_dst, table_id, c_small_k, c_halve_iters);
-                    const int rpb    = calc_rows_per_block(type, c_ncols_dst, table_id, c_small_k, nwarps);
-                    uint32_t total_blocks = 0;
-                    for (int k = 0; k < fusion_launch.multi_n; ++k) {
-                        fusion_launch.multi_block_off[k] = total_blocks;
-                        total_blocks += (fusion_launch.multi_nrows[k] + rpb - 1) / rpb;
-                    }
-                    fusion_launch.multi_block_off[fusion_launch.multi_n] = total_blocks;
-                    dims.first.x = total_blocks;
-                }
+                prepare_multi(c_ncols_dst, c_small_k, c_halve_iters, fusion_launch, dims.first);
                 mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
                     vx, vy, ids, fusion_launch, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
@@ -1439,24 +1444,30 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 2: {
             constexpr int c_ncols_dst = 2;
+            ggml_cuda_mm_fusion_args_device fusion_launch = fusion;
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            prepare_multi(c_ncols_dst, 0, false, fusion_launch, dims.first);
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion_launch, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
         case 3: {
             constexpr int c_ncols_dst = 3;
+            ggml_cuda_mm_fusion_args_device fusion_launch = fusion;
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            prepare_multi(c_ncols_dst, 0, false, fusion_launch, dims.first);
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion_launch, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
         case 4: {
             constexpr int c_ncols_dst = 4;
+            ggml_cuda_mm_fusion_args_device fusion_launch = fusion;
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            prepare_multi(c_ncols_dst, 0, false, fusion_launch, dims.first);
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion_launch, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
@@ -1679,7 +1690,7 @@ void ggml_cuda_mul_mat_vec_q(
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
-        GGML_ASSERT(  ids || dst->ne[1] == 1);
+        GGML_ASSERT(  ids || (dst->ne[1] >= 1 && dst->ne[1] <= 4));
         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
@@ -1705,6 +1716,7 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32);
             GGML_ASSERT(fusion->x_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->x_bias->ne[1] == src0->ne[2]);
+            GGML_ASSERT( ids || (dst->ne[1] == 1 || ggml_are_same_stride(fusion->x_bias, dst)));
             fusion_local.x_bias = fusion->x_bias->data;
         }
         if (fusion->gate) {
@@ -1715,6 +1727,7 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->gate_bias->type == GGML_TYPE_F32);
             GGML_ASSERT(fusion->gate_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->gate_bias->ne[1] == src0->ne[2]);
+            GGML_ASSERT( ids || (dst->ne[1] == 1 || ggml_are_same_stride(fusion->gate_bias, dst)));
             fusion_local.gate_bias = fusion->gate_bias->data;
         }
         if (fusion->x_scale) {
@@ -1732,7 +1745,7 @@ void ggml_cuda_mul_mat_vec_q(
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
         if (fusion->multi_n > 1) {
-            GGML_ASSERT(!ids && dst->ne[1] == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1);
+            GGML_ASSERT(!ids && dst->ne[1] >= 1 && dst->ne[1] <= 4 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1);
             GGML_ASSERT(!fusion->gate && !fusion->x_bias && !fusion->gate_bias &&
                         !fusion->x_scale && !fusion->gate_scale && !fusion->shared_up);
             GGML_ASSERT(fusion->multi_n <= ggml_cuda_mm_fusion_args_device::GGML_CUDA_MM_MULTI_MAX);
@@ -1743,7 +1756,7 @@ void ggml_cuda_mul_mat_vec_q(
                 GGML_ASSERT(mk_src0 && mk_dst);
                 GGML_ASSERT(mk_src0->type == src0->type && mk_src0->ne[0] == ne00 && mk_src0->nb[1] == nb01);
                 GGML_ASSERT(mk_src0->ne[2] == 1 && mk_src0->ne[3] == 1 && mk_dst->type == GGML_TYPE_F32);
-                GGML_ASSERT(mk_dst->ne[0] == mk_src0->ne[1] && mk_dst->ne[1] == 1 && mk_dst->ne[2] == 1 && mk_dst->ne[3] == 1);
+                GGML_ASSERT(mk_dst->ne[0] == mk_src0->ne[1] && mk_dst->ne[1] == dst->ne[1] && mk_dst->ne[2] == 1 && mk_dst->ne[3] == 1 && ggml_is_contiguous(mk_dst));
                 fusion_local.multi_vx[k]    = mk_src0->data;
                 fusion_local.multi_dst[k]   = (float *) mk_dst->data;
                 fusion_local.multi_nrows[k] = (uint32_t) mk_src0->ne[1];
