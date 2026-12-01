@@ -1072,8 +1072,29 @@ struct llama_moe_cache::impl {
                     wk_set(3, b);
                 }
                 const auto t0 = std::chrono::steady_clock::now();
-                for (const auto & c : job.stage) {
-                    memcpy(c.first, c.second.addr, c.second.size);
+                if (job.stage.size() >= 8) {
+                    llama_memory_ranges mr;
+                    mr.reserve(job.stage.size());
+                    for (const auto & c : job.stage) { mr.push_back(c.second); }
+                    llama_prefetch(std::move(mr));
+                    const size_t n_thr = std::min<size_t>(4, job.stage.size());
+                    std::vector<std::thread> pool;
+                    pool.reserve(n_thr - 1);
+                    for (size_t t = 1; t < n_thr; ++t) {
+                        pool.emplace_back([&, t]() {
+                            for (size_t i = t; i < job.stage.size(); i += n_thr) {
+                                memcpy(job.stage[i].first, job.stage[i].second.addr, job.stage[i].second.size);
+                            }
+                        });
+                    }
+                    for (size_t i = 0; i < job.stage.size(); i += n_thr) {
+                        memcpy(job.stage[i].first, job.stage[i].second.addr, job.stage[i].second.size);
+                    }
+                    for (auto & th : pool) { th.join(); }
+                } else {
+                    for (const auto & c : job.stage) {
+                        memcpy(c.first, c.second.addr, c.second.size);
+                    }
                 }
                 for (const auto & h : job.h2d) {
                     ggml_backend_tensor_set(h.tensor, h.src, h.offset, h.size);
@@ -3441,7 +3462,9 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             static size_t rr_offset = 0;
             const size_t rr_start = (mode == 2) ? (rr_offset += 12) : 0;
             const bool have_pinned = !pimpl->dstages.empty() && pimpl->dstages[0] != nullptr && pimpl->dstages[0]->base != nullptr;
-            const size_t stage_cap = have_pinned ? std::min<size_t>(64ULL << 20, pimpl->dstages[0]->cap) : (64ULL << 20);
+            const size_t stage_cap = (mode == 2)
+                ? (have_pinned ? (2 * pimpl->dstages[0]->cap) : (128ULL << 20))
+                : (have_pinned ? std::min<size_t>(64ULL << 20, pimpl->dstages[0]->cap) : (64ULL << 20));
             std::vector<std::pair<uint8_t *, llama_memory_range>> stage;
             size_t total_bytes = 0;
             pimpl->sg_pend.clear();
@@ -3465,12 +3488,12 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                         const int32_t il = g.sg_layers[s];
                         const bool is_edge = sg_is_edge_tier_layer(il, n_layers);
                         if ((pass == 0) != is_edge) { continue; }
-                        const int32_t max_per_layer = is_edge ? 4 : 2;
+                        const int32_t max_per_layer = (mode == 2 || is_edge) ? 4 : 2;
                         const float * row = (g.sg_logits_ptr ? g.sg_logits_ptr : g.sg_logits_host.data()) + s * (size_t) n_exp;
                         const int32_t * slots = (const int32_t *) pimpl->layers[il].slot_map->data;
                         top_idx.resize(n_exp);
                         for (int32_t i = 0; i < n_exp; ++i) { top_idx[i] = i; }
-                        const int32_t k = std::min(is_edge ? k_top : std::min(k_top, 6), n_exp);
+                        const int32_t k = std::min((mode == 2 || is_edge) ? k_top : std::min(k_top, 6), n_exp);
                         std::partial_sort(top_idx.begin(), top_idx.begin() + k, top_idx.end(),
                             [row](int32_t a, int32_t b) { return row[a] > row[b]; });
                         int32_t added_layer = 0;
