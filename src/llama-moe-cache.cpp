@@ -92,6 +92,42 @@ struct moe_cache_lru {
         seen.assign(n_expert, 0);
     }
 
+    // unlink the last n slots from list 0 at init for zero-hole concurrent H2D staging
+    void reserve_free(int32_t n, std::vector<int32_t> & out) {
+        n = std::max<int32_t>(0, std::min<int32_t>(n, n_slots - 1));
+        if (n <= 0) { return; }
+        const int32_t new_tail = n_slots - n - 1;
+        next[new_tail] = -1;
+        tail[0] = new_tail;
+        for (int32_t s = n_slots - n; s < n_slots; ++s) {
+            prev[s] = -1;
+            next[s] = -1;
+            list_of[s] = -1;
+            out.push_back(s);
+        }
+    }
+
+    // atomically splice pre-uploaded s_new into v's LRU position and unlink v
+    void swap_slot(int32_t v, int32_t s_new) {
+        const int c = list_of[v];
+        const int32_t p = prev[v];
+        const int32_t n = next[v];
+        prev[s_new] = p;
+        next[s_new] = n;
+        list_of[s_new] = (int8_t) c;
+        if (p >= 0) { next[p] = s_new; } else { head[c] = s_new; }
+        if (n >= 0) { prev[n] = s_new; } else { tail[c] = s_new; }
+        prev[v] = -1;
+        next[v] = -1;
+        list_of[v] = -1;
+        const int32_t key = key_of[v];
+        key_of[s_new] = key;
+        key_of[v] = -1;
+        if (key >= 0) {
+            slot_map[key_layer(key)][key_expert(key)] = s_new;
+        }
+    }
+
     // move slot s to the most recently used end of list c
     void move(int32_t s, int c) {
         const int from = list_of[s];
@@ -369,6 +405,7 @@ struct llama_moe_cache::impl {
         std::vector<float> sg_logits_host;
         float * sg_logits_ptr = nullptr; // points into pinned sg_ctrl_pinned when available, else sg_logits_host.data()
         std::vector<int32_t> sg_layers;
+        std::vector<int32_t> free_slots; // spare VRAM slots unlinked from lru for zero-hole concurrent H2D
     };
 
     struct layer {
@@ -649,6 +686,7 @@ struct llama_moe_cache::impl {
     struct sg_staged {
         int32_t il;
         int32_t e;
+        int32_t spare_slot = -1;
         std::vector<size_t> offs; // per bank ip
     };
     std::vector<sg_staged> sg_pend;
@@ -676,6 +714,15 @@ struct llama_moe_cache::impl {
     struct sg_h2d_entry { int32_t il; int32_t e; int32_t slot; };
     std::vector<sg_h2d_entry> sg_h2d_commit;
 
+    void return_sg_spare_slots() {
+        for (auto & item : sg_pend) {
+            if (item.spare_slot >= 0) {
+                groups[layers[item.il].ig].free_slots.push_back(item.spare_slot);
+                item.spare_slot = -1;
+            }
+        }
+    }
+
     void commit_sg_h2d() {
         std::vector<bool> group_touched(groups.size(), false);
         for (const auto & c : sg_h2d_commit) {
@@ -690,6 +737,7 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        return_sg_spare_slots();
         sg_h2d_commit.clear();
         sg_pend.clear();
         sg_stage_done.reset();
@@ -1661,6 +1709,10 @@ struct llama_moe_cache::impl {
             }
             size_t n_sg = 0;
             for (int32_t il : g.layers) { if (is_supergraph_layer(il)) { n_sg++; } }
+            if (sg_async_refresh && n_sg > 0 && (sg_refresh_n > 0 || sg_refresh_edge_n > 0)) {
+                const int32_t n_spare = std::min<int32_t>(48, std::min<int32_t>(g.n_slots / 4, (int32_t) n_sg * 4));
+                g.lru.reserve_free(n_spare, g.free_slots);
+            }
             const size_t sg_log_t = (sg_async_refresh && n_sg > 0 && (sg_refresh_n > 0 || sg_refresh_edge_n > 0)) ? (1 + n_sg) : 0;
             const size_t extra_dev = (route_bias_alpha > 0.0f ? g.layers.size() : n_sg) + n_sg + sg_log_t + (skip_wt_ratio > 0.0f ? g.layers.size() : 0);
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + extra_dev;
@@ -2095,7 +2147,7 @@ struct llama_moe_cache::impl {
                 }
             }
             std::sort(cs.begin(), cs.end(), by_count);
-            const size_t n_take = std::min(cs.size(), (size_t) g.n_slots);
+            const size_t n_take = std::min(cs.size(), (size_t) std::max<int32_t>(0, g.n_slots - (int32_t) g.free_slots.size()));
             rest.insert(rest.end(), cs.begin() + n_take, cs.end());
             std::vector<std::vector<int32_t>> sel(layers.size());
             for (size_t i = 0; i < n_take; ++i) {
@@ -3285,12 +3337,14 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             pimpl->sg_d2h_mode = 0;
             const int32_t n_layers = (int32_t) pimpl->layers.size();
             const int32_t k_top = pimpl->n_expert_used;
-            const bool have_pinned = !pimpl->dstages.empty() && pimpl->dstages[0] != nullptr && pimpl->dstages[0]->base != nullptr;
+            const bool mixed_edge = (pimpl->supergraph_edge_lo > 0 || pimpl->supergraph_edge_hi > 0);
+            const bool have_pinned = !mixed_edge && !pimpl->dstages.empty() && pimpl->dstages[0] != nullptr && pimpl->dstages[0]->base != nullptr;
             const size_t stage_cap = (mode == 4)
                 ? (have_pinned ? (2 * pimpl->dstages[0]->cap) : (128ULL << 20))
                 : (have_pinned ? std::min<size_t>(64ULL << 20, pimpl->dstages[0]->cap) : (64ULL << 20));
             std::vector<std::pair<uint8_t *, llama_memory_range>> stage;
             size_t total_bytes = 0;
+            pimpl->return_sg_spare_slots();
             pimpl->sg_pend.clear();
             pimpl->sg_hits.assign(n_layers, {});
             std::vector<int32_t> top_idx;
@@ -3418,16 +3472,23 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                     for (const auto & f : fills) {
                         for (size_t k = idx; k < j; ++k) {
                             if (pimpl->sg_pend[k].e == f.expert) {
-                                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                                    ggml_tensor * bank = g.banks[ip];
-                                    const size_t dst_off = (size_t) f.slot * bank->nb[2];
-                                    ggml_backend_tensor_set_async(b, bank, pimpl->sg_stage_ptr + pimpl->sg_pend[k].offs[ip], dst_off, bank->nb[2]);
-                                    for (int sc = 0; sc < LLAMA_MOE_CACHE_SCALE_COUNT; ++sc) {
-                                        if (g.scale_banks[ip][sc] != nullptr) {
-                                            const size_t rsz = (size_t) g.scale_rows[ip][sc] * sizeof(float);
-                                            ggml_backend_tensor_set_async(b, g.scale_banks[ip][sc],
-                                                l.scales[ip][sc].data() + (size_t) f.expert * g.scale_rows[ip][sc],
-                                                (size_t) f.slot * rsz, rsz);
+                                if (pimpl->sg_pend[k].spare_slot >= 0) {
+                                    // Zero-stall atomic pointer swap: weights + scales were already uploaded concurrently to spare_slot
+                                    g.lru.swap_slot(f.slot, pimpl->sg_pend[k].spare_slot);
+                                    g.free_slots.push_back(f.slot);
+                                    pimpl->sg_pend[k].spare_slot = -1;
+                                } else {
+                                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                        ggml_tensor * bank = g.banks[ip];
+                                        const size_t dst_off = (size_t) f.slot * bank->nb[2];
+                                        ggml_backend_tensor_set_async(b, bank, pimpl->sg_stage_ptr + pimpl->sg_pend[k].offs[ip], dst_off, bank->nb[2]);
+                                        for (int sc = 0; sc < LLAMA_MOE_CACHE_SCALE_COUNT; ++sc) {
+                                            if (g.scale_banks[ip][sc] != nullptr) {
+                                                const size_t rsz = (size_t) g.scale_rows[ip][sc] * sizeof(float);
+                                                ggml_backend_tensor_set_async(b, g.scale_banks[ip][sc],
+                                                    l.scales[ip][sc].data() + (size_t) f.expert * g.scale_rows[ip][sc],
+                                                    (size_t) f.slot * rsz, rsz);
+                                            }
                                         }
                                     }
                                 }
@@ -3436,6 +3497,12 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                         }
                     }
                     group_touched[l.ig] = true;
+                }
+                for (size_t k = idx; k < j; ++k) {
+                    if (pimpl->sg_pend[k].spare_slot >= 0) {
+                        g.free_slots.push_back(pimpl->sg_pend[k].spare_slot);
+                        pimpl->sg_pend[k].spare_slot = -1;
+                    }
                 }
                 committed += (j - idx);
                 idx = j;
@@ -3461,12 +3528,14 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             const int32_t k_top = pimpl->n_expert_used;
             static size_t rr_offset = 0;
             const size_t rr_start = (mode == 2) ? (rr_offset += 12) : 0;
-            const bool have_pinned = !pimpl->dstages.empty() && pimpl->dstages[0] != nullptr && pimpl->dstages[0]->base != nullptr;
+            const bool mixed_edge = (pimpl->supergraph_edge_lo > 0 || pimpl->supergraph_edge_hi > 0);
+            const bool have_pinned = !mixed_edge && !pimpl->dstages.empty() && pimpl->dstages[0] != nullptr && pimpl->dstages[0]->base != nullptr;
             const size_t stage_cap = (mode == 2)
                 ? (have_pinned ? (2 * pimpl->dstages[0]->cap) : (128ULL << 20))
                 : (have_pinned ? std::min<size_t>(64ULL << 20, pimpl->dstages[0]->cap) : (64ULL << 20));
             std::vector<std::pair<uint8_t *, llama_memory_range>> stage;
             size_t total_bytes = 0;
+            pimpl->return_sg_spare_slots();
             pimpl->sg_pend.clear();
             pimpl->sg_hits.assign(n_layers, {});
             std::vector<int32_t> top_idx;
@@ -3511,10 +3580,12 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                                 if (g.banks[ip]->type != l.experts[ip]->type) { same_type = false; break; }
                                 exp_bytes += g.banks[ip]->nb[2];
                             }
-                            if (!same_type || total_bytes + exp_bytes > pass_cap) { continue; }
+                            if (!same_type || total_bytes + exp_bytes > pass_cap || g.free_slots.empty()) { continue; }
                             llama_moe_cache::impl::sg_staged item;
                             item.il = il;
                             item.e  = e;
+                            item.spare_slot = g.free_slots.back();
+                            g.free_slots.pop_back();
                             item.offs.resize(l.experts.size());
                             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                                 item.offs[ip] = total_bytes;
@@ -3534,17 +3605,31 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                     pimpl->sg_stage_ptr = pimpl->sg_stage_buf.data();
                 }
                 stage.reserve(pimpl->sg_pend.size() * 3);
+                std::vector<llama_moe_cache::impl::io_job::h2d_copy> h2d;
+                h2d.reserve(pimpl->sg_pend.size() * 3);
                 for (const auto & item : pimpl->sg_pend) {
                     const auto & l = pimpl->layers[item.il];
                     const auto & g = pimpl->groups[l.ig];
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                         const size_t sz = g.banks[ip]->nb[2];
-                        stage.push_back({ pimpl->sg_stage_ptr + item.offs[ip],
+                        uint8_t * dst_host = pimpl->sg_stage_ptr + item.offs[ip];
+                        stage.push_back({ dst_host,
                             { (uint8_t *) l.experts[ip]->data + (size_t) item.e * sz, sz } });
+                        if (item.spare_slot >= 0) {
+                            h2d.push_back({ g.banks[ip], dst_host, (size_t) item.spare_slot * sz, sz });
+                            for (int sc = 0; sc < LLAMA_MOE_CACHE_SCALE_COUNT; ++sc) {
+                                if (g.scale_banks[ip][sc] != nullptr) {
+                                    const size_t rsz = (size_t) g.scale_rows[ip][sc] * sizeof(float);
+                                    h2d.push_back({ g.scale_banks[ip][sc],
+                                        l.scales[ip][sc].data() + (size_t) item.e * g.scale_rows[ip][sc],
+                                        (size_t) item.spare_slot * rsz, rsz });
+                                }
+                            }
+                        }
                     }
                 }
                 pimpl->sg_stage_done = std::make_shared<std::atomic<bool>>(false);
-                pimpl->worker_push_stage(std::move(stage), pimpl->sg_stage_done, &pimpl->sg_stage_outstanding);
+                pimpl->worker_push_stage(std::move(stage), pimpl->sg_stage_done, &pimpl->sg_stage_outstanding, std::move(h2d));
             }
         }
     }
