@@ -3178,9 +3178,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
         pimpl->sg_decode_step += n_tokens;
         const int64_t step = pimpl->sg_decode_step;
         const bool do_sync_full = pimpl->sg_refresh_n > 0 &&
-            (step == 1 || (pimpl->sg_sync_full &&
-                (step == pimpl->sg_refresh_first ||
-                 (step > pimpl->sg_refresh_first && (step % pimpl->sg_refresh_n) < n_tokens))));
+            (step == 1 || (pimpl->sg_sync_full && step == pimpl->sg_refresh_first));
         if (do_sync_full) {
             if (pimpl->sg_stage_done) {
                 while (!pimpl->sg_stage_done->load(std::memory_order_acquire)) {
@@ -3193,11 +3191,70 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
         }
         pimpl->sg_refresh_mode = 0;
 
-        // 1. Expose worker-uploaded slots in slot_map_dev & route_bias (0 expert weight bytes on compute stream!)
+        // 1. Atomically commit background-staged misses into VRAM (zero quarantine holes during NVMe read!)
         if (pimpl->sg_stage_done && pimpl->sg_stage_done->load(std::memory_order_acquire)) {
-            pimpl->commit_sg_h2d();
+            std::vector<moe_cache_lru::fill> fills, cpu;
+            size_t n_hit = 0;
+            std::vector<bool> group_touched(pimpl->groups.size(), false);
+            size_t idx = pimpl->sg_commit_pos;
+            size_t committed = 0;
+            while (idx < pimpl->sg_pend.size() && (pimpl->sg_commit_max == 0 || committed < pimpl->sg_commit_max)) {
+                const int32_t il = pimpl->sg_pend[idx].il;
+                size_t j = idx;
+                std::vector<int32_t> plan_ids;
+                while (j < pimpl->sg_pend.size() && pimpl->sg_pend[j].il == il &&
+                       (pimpl->sg_commit_max == 0 || committed + (j - idx) < pimpl->sg_commit_max || j == idx)) {
+                    plan_ids.push_back(pimpl->sg_pend[j].e);
+                    ++j;
+                }
+                if ((size_t) il < pimpl->sg_hits.size()) {
+                    plan_ids.insert(plan_ids.end(), pimpl->sg_hits[il].begin(), pimpl->sg_hits[il].end());
+                }
+                auto & l = pimpl->layers[il];
+                auto & g = pimpl->groups[l.ig];
+                ggml_backend_t b = pimpl->devices[g.id].backend;
+                if (g.lru.plan(il, plan_ids.data(), plan_ids.size(), 1, (int32_t) plan_ids.size(), pimpl->n_zero,
+                        [](size_t) { return (size_t) 0; }, fills, cpu, n_hit)) {
+                    for (const auto & f : fills) {
+                        for (size_t k = idx; k < j; ++k) {
+                            if (pimpl->sg_pend[k].e == f.expert) {
+                                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                    ggml_tensor * bank = g.banks[ip];
+                                    const size_t dst_off = (size_t) f.slot * bank->nb[2];
+                                    ggml_backend_tensor_set_async(b, bank, pimpl->sg_stage_ptr + pimpl->sg_pend[k].offs[ip], dst_off, bank->nb[2]);
+                                    for (int sc = 0; sc < LLAMA_MOE_CACHE_SCALE_COUNT; ++sc) {
+                                        if (g.scale_banks[ip][sc] != nullptr) {
+                                            const size_t rsz = (size_t) g.scale_rows[ip][sc] * sizeof(float);
+                                            ggml_backend_tensor_set_async(b, g.scale_banks[ip][sc],
+                                                l.scales[ip][sc].data() + (size_t) f.expert * g.scale_rows[ip][sc],
+                                                (size_t) f.slot * rsz, rsz);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    group_touched[l.ig] = true;
+                }
+                committed += (j - idx);
+                idx = j;
+            }
+            for (size_t ig = 0; ig < pimpl->groups.size(); ++ig) {
+                if (group_touched[ig]) {
+                    for (int32_t jl : pimpl->groups[ig].layers) {
+                        pimpl->sync_route_bias(jl);
+                    }
+                }
+            }
+            pimpl->sg_commit_pos = idx;
+            if (pimpl->sg_commit_pos >= pimpl->sg_pend.size()) {
+                pimpl->sg_pend.clear();
+                pimpl->sg_stage_done.reset();
+                pimpl->sg_commit_pos = 0;
+            }
         } else if (pimpl->sg_d2h_mode != 0 && !pimpl->sg_stage_done) {
-            // 2. Process completed async D2H logits, cap misses per layer, stage into pinned dstages[0] (<= 32 MiB)
+            // 2. Process completed async D2H logits, cap misses per layer, stage into pinned dstages[0] (<= 64 MiB)
             const int32_t mode = pimpl->sg_d2h_mode;
             pimpl->sg_d2h_mode = 0;
             const int32_t n_layers = (int32_t) pimpl->layers.size();
@@ -3212,7 +3269,6 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             pimpl->sg_hits.assign(n_layers, {});
             std::vector<int32_t> top_idx;
 
-            // Two-pass admission: edge layers (L0, L43..L47) FIRST (capped at stage_cap/2 on full refresh so middle layers aren't starved)
             std::vector<bool> dev_synced(pimpl->devices.size(), false);
             for (int pass = 0; pass < 2; ++pass) {
                 if (pass == 1 && (mode == 1 || sg_refresh_edge_only_enabled())) { break; }
@@ -3230,7 +3286,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                         const int32_t il = g.sg_layers[s];
                         const bool is_edge = sg_is_edge_tier_layer(il, n_layers);
                         if ((pass == 0) != is_edge) { continue; }
-                        const int32_t max_per_layer = is_edge ? 4 : 1;
+                        const int32_t max_per_layer = is_edge ? 4 : 2;
                         const float * row = (g.sg_logits_ptr ? g.sg_logits_ptr : g.sg_logits_host.data()) + s * (size_t) n_exp;
                         const int32_t * slots = (const int32_t *) pimpl->layers[il].slot_map->data;
                         top_idx.resize(n_exp);
@@ -3275,74 +3331,18 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                     pimpl->sg_stage_buf.resize(total_bytes);
                     pimpl->sg_stage_ptr = pimpl->sg_stage_buf.data();
                 }
-                std::vector<moe_cache_lru::fill> fills, cpu;
-                size_t n_hit = 0;
-                std::vector<bool> group_touched(pimpl->groups.size(), false);
-                std::vector<llama_moe_cache::impl::io_job::h2d_copy> h2d;
                 stage.reserve(pimpl->sg_pend.size() * 3);
-                h2d.reserve(pimpl->sg_pend.size() * 4);
-                pimpl->sg_h2d_commit.clear();
-
-                // Plan & quarantine victim slots now (GPU is already idle from sync above) so worker uploads
-                // concurrently on cudaStreamPerThread without stalling the compute stream!
-                for (size_t idx = 0; idx < pimpl->sg_pend.size(); ) {
-                    const int32_t il = pimpl->sg_pend[idx].il;
-                    size_t j = idx;
-                    std::vector<int32_t> plan_ids;
-                    while (j < pimpl->sg_pend.size() && pimpl->sg_pend[j].il == il) {
-                        plan_ids.push_back(pimpl->sg_pend[j].e);
-                        ++j;
-                    }
-                    if ((size_t) il < pimpl->sg_hits.size()) {
-                        plan_ids.insert(plan_ids.end(), pimpl->sg_hits[il].begin(), pimpl->sg_hits[il].end());
-                    }
-                    auto & l = pimpl->layers[il];
-                    auto & g = pimpl->groups[l.ig];
-                    if (g.lru.plan(il, plan_ids.data(), plan_ids.size(), 1, (int32_t) plan_ids.size(), pimpl->n_zero,
-                            [](size_t) { return (size_t) 0; }, fills, cpu, n_hit)) {
-                        for (const auto & f : fills) {
-                            for (size_t k = idx; k < j; ++k) {
-                                if (pimpl->sg_pend[k].e == f.expert) {
-                                    // Quarantine slot until worker finishes concurrent H2D
-                                    ((int32_t *) l.slot_map->data)[f.expert] = g.n_slots;
-                                    pimpl->sg_h2d_commit.push_back({ il, f.expert, f.slot });
-                                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                                        ggml_tensor * bank = g.banks[ip];
-                                        const size_t sz = bank->nb[2];
-                                        uint8_t * sptr = pimpl->sg_stage_ptr + pimpl->sg_pend[k].offs[ip];
-                                        stage.push_back({ sptr, { (uint8_t *) l.experts[ip]->data + (size_t) f.expert * sz, sz } });
-                                        h2d.push_back({ bank, sptr, (size_t) f.slot * sz, sz });
-                                        for (int sc = 0; sc < LLAMA_MOE_CACHE_SCALE_COUNT; ++sc) {
-                                            if (g.scale_banks[ip][sc] != nullptr) {
-                                                const size_t rsz = (size_t) g.scale_rows[ip][sc] * sizeof(float);
-                                                h2d.push_back({ g.scale_banks[ip][sc],
-                                                    l.scales[ip][sc].data() + (size_t) f.expert * g.scale_rows[ip][sc],
-                                                    (size_t) f.slot * rsz, rsz });
-                                            }
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        group_touched[l.ig] = true;
-                    }
-                    idx = j;
-                }
-                for (size_t ig = 0; ig < pimpl->groups.size(); ++ig) {
-                    if (group_touched[ig]) {
-                        for (int32_t jl : pimpl->groups[ig].layers) {
-                            pimpl->sync_route_bias(jl);
-                        }
+                for (const auto & item : pimpl->sg_pend) {
+                    const auto & l = pimpl->layers[item.il];
+                    const auto & g = pimpl->groups[l.ig];
+                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                        const size_t sz = g.banks[ip]->nb[2];
+                        stage.push_back({ pimpl->sg_stage_ptr + item.offs[ip],
+                            { (uint8_t *) l.experts[ip]->data + (size_t) item.e * sz, sz } });
                     }
                 }
-                if (!stage.empty()) {
-                    pimpl->sg_stage_done = std::make_shared<std::atomic<bool>>(false);
-                    pimpl->worker_push_stage(std::move(stage), pimpl->sg_stage_done, &pimpl->sg_stage_outstanding, std::move(h2d));
-                } else {
-                    pimpl->sg_pend.clear();
-                    pimpl->sg_h2d_commit.clear();
-                }
+                pimpl->sg_stage_done = std::make_shared<std::atomic<bool>>(false);
+                pimpl->worker_push_stage(std::move(stage), pimpl->sg_stage_done, &pimpl->sg_stage_outstanding);
             }
         }
     } else {
@@ -3364,7 +3364,7 @@ void llama_moe_cache::end_decode_step(int64_t n_tokens) {
         return;
     }
     const int64_t step = pimpl->sg_decode_step;
-    const bool full_ref = !pimpl->sg_sync_full && pimpl->sg_refresh_n > 0 &&
+    const bool full_ref = pimpl->sg_refresh_n > 0 &&
         (step == 1 || step == pimpl->sg_refresh_first ||
          (step > pimpl->sg_refresh_first && (step % pimpl->sg_refresh_n) == 0));
     const bool edge_ref = pimpl->sg_refresh_edge_n > 0 &&
