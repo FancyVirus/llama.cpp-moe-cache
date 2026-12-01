@@ -3411,8 +3411,15 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         (pimpl->sg_refresh_mode == 3 ||
          (pimpl->sg_refresh_mode == 2 && (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()))) ||
          (pimpl->sg_refresh_mode == 1 && sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size())));
-    ggml_tensor * cpu_map  = (cpu_part && !sg_refresh_layer) ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
-    ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
+    const bool sg_direct = !sg_refresh_layer &&
+        il >= 0 && il < (int32_t) pimpl->layers.size() && pimpl->layers[il].ig >= 0 &&
+        selected_experts->ne[1] > 0 && selected_experts->ne[1] <= pimpl->supergraph_max_tok &&
+        pimpl->layers[il].slot_map_dev != nullptr &&
+        pimpl->groups[pimpl->layers[il].ig].lru.n_filled > 0 &&
+        (pimpl->n_zero > 0 || pimpl->groups[pimpl->layers[il].ig].lru.n_filled == pimpl->groups[pimpl->layers[il].ig].n_slots);
+    ggml_tensor * cpu_map  = (!sg_direct && cpu_part && !sg_refresh_layer) ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
+    ggml_tensor * slot_map = sg_direct ? pimpl->layers[il].slot_map_dev :
+        pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
         return {};
     }
@@ -3441,7 +3448,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     // Zero-Sync Pure-VRAM Super-Graph: for protected middle layers on decode / speculative verify (n_tokens <= supergraph_max_tok),
     // read GPU-resident slot_map_dev directly with no host-weight split, no copy() callback, and no CPU split.
-    if (!sg_refresh_layer && selected_experts->ne[1] <= pimpl->supergraph_max_tok && pimpl->layers[il].slot_map_dev != nullptr) {
+    if (sg_direct) {
         ggml_tensor * slots = ggml_get_rows(ctx0, pimpl->layers[il].slot_map_dev, ids);
         if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
             return {};
