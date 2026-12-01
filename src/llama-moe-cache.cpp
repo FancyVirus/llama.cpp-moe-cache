@@ -3199,19 +3199,16 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
         pimpl->sg_sync_stage     = 0;
         pimpl->sg_last_full_step = 0;
         pimpl->sg_last_edge_step = 0;
-        pimpl->sg_refresh_mode   = (pimpl->sg_prompt || n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
-        if (!pimpl->sg_prompt || !pimpl->sg_async_refresh || pimpl->sg_prompt_staged ||
+        pimpl->sg_refresh_mode   = ((pimpl->sg_prompt && n_tokens > 32) || n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
+        if (!(pimpl->sg_prompt && n_tokens > 32) || !pimpl->sg_async_refresh || pimpl->sg_prompt_staged ||
                 pimpl->sg_d2h_mode != 3 || (n_outputs == 0 && pimpl->sg_prompt_chunks < 2)) {
             return pimpl->sg_refresh_mode != prev;
         }
-        pimpl->sg_prompt_staged = true; // fall through once to stage prompt-hot experts during prefill
+        pimpl->sg_prompt_staged = true; // fall through once to stage prompt-hot experts during multi-chunk prefill
     } else if (pimpl->sg_async_refresh) {
         pimpl->sg_prompt_active = false;
         pimpl->sg_decode_step += n_tokens;
         const int64_t step = pimpl->sg_decode_step;
-        if (step == 1 && !pimpl->sg_prompt_staged && pimpl->sg_d2h_mode == 3) {
-            pimpl->sg_prompt_staged = true; // 1-chunk prompt fallback
-        }
         if (pimpl->sg_prompt_staged && pimpl->sg_sync_stage < 2) {
             pimpl->sg_sync_stage = 2;
             pimpl->sg_last_full_step = step;
@@ -3568,6 +3565,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const bool sg_direct = !sg_refresh_layer &&
         il >= 0 && il < (int32_t) pimpl->layers.size() && pimpl->layers[il].ig >= 0 &&
         selected_experts->ne[1] > 0 && selected_experts->ne[1] <= pimpl->supergraph_max_tok &&
+        (selected_experts->ne[1] <= 8 || (pimpl->sg_prompt && selected_experts->ne[1] > 32)) &&
         pimpl->layers[il].slot_map_dev != nullptr &&
         pimpl->groups[pimpl->layers[il].ig].lru.n_filled > 0 &&
         (pimpl->n_zero > 0 || pimpl->groups[pimpl->layers[il].ig].lru.n_filled == pimpl->groups[pimpl->layers[il].ig].n_slots);
