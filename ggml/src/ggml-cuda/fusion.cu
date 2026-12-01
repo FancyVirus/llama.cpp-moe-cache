@@ -1957,7 +1957,7 @@ static int ggml_cuda_match_multi_mmvq(const ggml_cgraph * cgraph, int i, bool ch
         ggml_get_src_scale(n0, 0) != nullptr || ggml_get_op_params_i32(n0, 1) != GGML_HINT_NONE) {
         return 0;
     }
-    if (check_runtime && (n0->ne[1] < 1 || n0->ne[1] > 4 || !ggml_cuda_should_fuse_mul_mat_vec_q(n0) ||
+    if (check_runtime && (n0->ne[1] < 1 || n0->ne[1] > MMVQ_MAX_BATCH_SIZE || !ggml_cuda_should_fuse_mul_mat_vec_q(n0) ||
         ggml_backend_buffer_get_usage(s0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE)) {
         return 0;
     }

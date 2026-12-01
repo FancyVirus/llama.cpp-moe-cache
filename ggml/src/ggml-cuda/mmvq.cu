@@ -1701,7 +1701,7 @@ void ggml_cuda_mul_mat_vec_q(
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
-        GGML_ASSERT(  ids || (dst->ne[1] >= 1 && dst->ne[1] <= 4));
+        GGML_ASSERT(  ids || (dst->ne[1] >= 1 && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE));
         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
@@ -1756,7 +1756,7 @@ void ggml_cuda_mul_mat_vec_q(
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
         if (fusion->multi_n > 1) {
-            GGML_ASSERT(!ids && dst->ne[1] >= 1 && dst->ne[1] <= 4 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1);
+            GGML_ASSERT(!ids && dst->ne[1] >= 1 && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1);
             GGML_ASSERT(!fusion->gate && !fusion->x_bias && !fusion->gate_bias &&
                         !fusion->x_scale && !fusion->gate_scale && !fusion->shared_up);
             GGML_ASSERT(fusion->multi_n <= ggml_cuda_mm_fusion_args_device::GGML_CUDA_MM_MULTI_MAX);
