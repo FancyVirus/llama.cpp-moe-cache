@@ -55,6 +55,8 @@ struct moe_cache_lru {
     int32_t tail[n_class];
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
     int32_t n_filled = 0;         // slots that hold an expert
+    int32_t n_reserved = 0;       // spare slots unlinked by reserve_free
+    int32_t capacity() const { return n_slots - n_reserved; }
 
     std::vector<float>   crf;      // [n_layer*n_expert]
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
@@ -105,6 +107,7 @@ struct moe_cache_lru {
             list_of[s] = -1;
             out.push_back(s);
         }
+        n_reserved += n;
     }
 
     // atomically splice pre-uploaded s_new into v's LRU position and unlink v
@@ -254,7 +257,7 @@ struct moe_cache_lru {
                 uniq.push_back(ids[i]);
             }
         }
-        if (uniq.size() > (size_t) n_slots) {
+        if (uniq.size() > (size_t) capacity()) {
             return false;
         }
 
@@ -2332,7 +2335,7 @@ struct llama_moe_cache::impl {
         const layer & l = layers[il];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].lru.capacity()) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
@@ -2531,7 +2534,7 @@ struct llama_moe_cache::impl {
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
         // Super-Graph layers use full admission (share_q = 0) during prompt eval so prompt topic experts populate VRAM before decode
-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots && l.slot_map_dev == nullptr ? cpu_share_q : 0;
+        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.capacity() && l.slot_map_dev == nullptr ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
@@ -2665,6 +2668,7 @@ struct llama_moe_cache::impl {
                 }
                 for (int32_t k = 0; k < n_used; ++k) {
                     const int32_t e = ids[t*n_used + k];
+                    if (e < 0 || e >= n_expert_model) { continue; }
                     int8_t & r = min_rank[e];
                     r = std::min<int8_t>(r, (int8_t) k);
                     if (do_wt_skip && w_max > 1e-8f) {
@@ -2683,6 +2687,7 @@ struct llama_moe_cache::impl {
             for (int64_t t = 0; t < n_tok; ++t) {
                 for (int32_t k = 0; k < n_used; ++k) {
                     const int32_t e = ids[t*n_used + k];
+                    if (e < 0 || e >= n_expert_model) { continue; }
                     min_rank[e] = 127;
                     if (do_wt_skip) { max_rel_w[e] = 0.0f; }
                 }
@@ -3817,7 +3822,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         (selected_experts->ne[1] <= 8 || (pimpl->sg_prompt && selected_experts->ne[1] > 32)) &&
         pimpl->layers[il].slot_map_dev != nullptr &&
         pimpl->groups[pimpl->layers[il].ig].lru.n_filled > 0 &&
-        (pimpl->n_zero > 0 || pimpl->groups[pimpl->layers[il].ig].lru.n_filled == pimpl->groups[pimpl->layers[il].ig].n_slots);
+        (pimpl->n_zero > 0 || pimpl->groups[pimpl->layers[il].ig].lru.n_filled == pimpl->groups[pimpl->layers[il].ig].lru.capacity());
     ggml_tensor * cpu_map  = (!sg_direct && cpu_part && !sg_refresh_layer) ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = sg_direct ? pimpl->layers[il].slot_map_dev :
         pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
