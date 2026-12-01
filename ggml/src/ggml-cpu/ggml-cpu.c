@@ -1707,9 +1707,10 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
-static void ggml_compute_forward_mul_mat_id(
+static void ggml_compute_forward_mul_mat_id_impl(
         const struct ggml_compute_params * params,
-              struct ggml_tensor * dst) {
+              struct ggml_tensor * dst,
+              struct ggml_tensor * dst2) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -1764,6 +1765,93 @@ static void ggml_compute_forward_mul_mat_id(
     char * tiled_scratch = incr_ptr_aligned(&wdata_cur, ggml_tiled_wdata_size(nth, dst), 64);
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
+
+    // i52.1: 1-token compact fast path (skips 512-expert memset/atomic_current_chunk/scan, supports fused up+gate)
+    if (ids->ne[1] == 1 && ne12 == 1 && ne13 == 1 && n_ids <= 32 && n_ids * (dst2 ? 2 : 1) <= n_as) {
+        int32_t act_a[32], act_id[32];
+        int n_act = 0;
+        for (int id = 0; id < n_ids; ++id) {
+            const int32_t i02 = *(const int32_t *)((const char *) ids->data + id*ids->nb[0]);
+            assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
+            if (i02 != -1) {
+                act_a[n_act]  = i02;
+                act_id[n_act] = id;
+                ++n_act;
+            } else if (ith == 0) {
+                memset((char *) dst->data + id*nb1, 0, ne0*sizeof(float));
+                if (dst2) { memset((char *) dst2->data + id*dst2->nb[1], 0, dst2->ne[0]*sizeof(float)); }
+            }
+        }
+        if (n_act == 0) {
+            return;
+        }
+        if (src1->type != vec_dot_type) {
+            const size_t bs   = ggml_blck_size(vec_dot_type);
+            const size_t nbw0 = ggml_type_size(vec_dot_type);
+            const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
+            const int64_t n_blk = ne10 / (int64_t) bs;
+            const bool active_only = (ne11 == n_ids);
+            const int64_t n_rows = active_only ? n_act : ne11;
+            const int64_t total_blk = n_rows * n_blk;
+            for (int64_t tb = ith; tb < total_blk; tb += nth) {
+                const int64_t r = tb / n_blk;
+                const int64_t b = tb % n_blk;
+                const int64_t i11 = active_only ? act_id[r] : r;
+                const void * s1 = (const char *) src1->data + i11*nb11 + b*(int64_t)bs*nb10;
+                void       * wd = (char *) params->wdata + i11*nbw1 + b*nbw0;
+                if (src1->type == GGML_TYPE_BF16) {
+                    ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) s1, wd, bs, vec_dot_type);
+                } else {
+                    from_float((const float *) s1, wd, bs);
+                }
+            }
+        }
+        const int n_ops = dst2 ? 2 : 1;
+        for (int k = ith; k < n_act * n_ops; k += nth) {
+            *(atomic_int *)(atomic_current_chunk + k) = nth;
+        }
+        ggml_barrier(params->threadpool);
+
+        struct ggml_tensor * ops[2] = { dst, dst2 };
+        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        const bool disable_chunking = ggml_is_numa();
+        const bool steal = !disable_chunking && ggml_mmid_steal();
+        for (int op = 0; op < n_ops; ++op) {
+            struct ggml_tensor * d = ops[op];
+            const struct ggml_tensor * s0 = d->src[0];
+            ggml_vec_dot_t const vd = type_traits_cpu[s0->type].vec_dot;
+            const int64_t nr0 = s0->ne[1];
+            int64_t nchunk0 = (nr0 + 63) / 64;
+            if (nchunk0 < nth * 4 || disable_chunking) {
+                nchunk0 = steal ? MIN(nr0, (int64_t) nth * 4) : MIN(nr0, (int64_t) nth);
+            }
+            const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+            for (int k = 0; k < n_act; ++k) {
+                const char * s0_cur = (const char *) s0->data + act_a[k] * s0->nb[2];
+                const int id = act_id[k];
+                const int64_t i11 = id % ne11;
+                const char * s1_col = (const char *) wdata + ((src1_cont || src1->type != vec_dot_type) ? i11*row_size : i11*nb11);
+                float * dst_col = (float *)((char *) d->data + id*d->nb[1]);
+                atomic_int * ctr = (atomic_int *)(atomic_current_chunk + op*n_act + k);
+                for (int c = ith; c < nchunk0; c = (nth >= nchunk0) ? (int) nchunk0 : atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed)) {
+                    const int64_t ir0_start = dr0 * c;
+                    const int64_t ir0_end   = MIN(ir0_start + dr0, nr0);
+                    float tmp[16];
+                    for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += 16) {
+                        const int64_t n = MIN(iir0 + 16, ir0_end) - iir0;
+                        for (int64_t j = 0; j < n; ++j) {
+                            vd(ne00, &tmp[j], 0, s0_cur + (iir0 + j)*s0->nb[1], 0, s1_col, 0, 1);
+                        }
+                        memcpy(&dst_col[iir0], tmp, n*sizeof(float));
+                    }
+                }
+            }
+        }
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        if (dst2) { ggml_compute_forward_mul_mat_id_scale(params, dst2); }
+        return;
+    }
 
     // Zero-miss short-circuit: if every expert id is -1 (all hits on GPU), zero dst and skip from_float + barriers
     bool any_active = false;
@@ -1931,6 +2019,12 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     ggml_compute_forward_mul_mat_id_scale(params, dst);
+}
+
+static void ggml_compute_forward_mul_mat_id(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    ggml_compute_forward_mul_mat_id_impl(params, dst, NULL);
 }
 
 /////////////////////////////////
@@ -3292,6 +3386,24 @@ static int ggml_cpu_try_fuse_ops(
                 mul_w->nb[0]        == sizeof(float)) {
 
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
+                return 1;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT_ID && !ggml_is_empty(node) && node_n + 1 < cgraph->n_nodes) {
+        struct ggml_tensor * next = cgraph->nodes[node_n + 1];
+        if (next->op == GGML_OP_MUL_MAT_ID && !ggml_is_empty(next) &&
+            (next->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+            next->src[0] != node && next->src[1] == node->src[1] && next->src[2] == node->src[2] &&
+            node->src[2]->ne[1] == 1 && node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+            node->src[2]->ne[0] <= 32 && node->src[2]->ne[0] * 2 <= node->src[0]->ne[2] &&
+            node->src[3] == NULL && next->src[3] == NULL &&
+            type_traits_cpu[node->src[0]->type].vec_dot_type == type_traits_cpu[next->src[0]->type].vec_dot_type) {
+            size_t dummy = 0;
+            if (!ggml_cpu_extra_work_size(params->nth, node, &dummy) &&
+                !ggml_cpu_extra_work_size(params->nth, next, &dummy)) {
+                ggml_compute_forward_mul_mat_id_impl(params, node, next);
                 return 1;
             }
         }

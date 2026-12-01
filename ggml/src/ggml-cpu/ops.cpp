@@ -5534,9 +5534,9 @@ static void ggml_compute_forward_get_rows_f32(
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
 
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
+    // row range for this thread (avoid 8-core false-sharing on tiny 32-40B cpu_ids GET_ROWS)
+    const int ir0 = (nr * nc <= 64) ? (ith == 0 ? 0 : nr) : dr*ith;
+    const int ir1 = (nr * nc <= 64) ? nr : MIN(ir0 + dr, nr);
 
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i/(ne11*ne10);
