@@ -768,13 +768,13 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
         const int64_t o1    = other_stride / sizeof(float);
         const int64_t nrows = ggml_nrows(mul_node);
         const bool can_vec  = ggml_is_contiguous(mul_node)
-            && (nc % MATRIX_ROW_PADDING == 0)
+            && (nc % QK8_1 == 0) && (k % MATRIX_ROW_PADDING == 0)
             && (o0 % 4 == 0) && (o1 % 4 == 0)
             && ((((uintptr_t) unary_src->data | (uintptr_t) other_src->data | (uintptr_t) mul_node->data) & 15) == 0);
         if (can_vec) {
             int q8_slot = 0;
             block_q8_1 * q8_1_d = nullptr;
-            if (nrows <= 8) {
+            if (mul_node->ne[2] * mul_node->ne[3] <= 8) {
                 q8_slot = ctx.pick_q8_1_cache_slot(mul_node->data);
                 q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf((size_t) (k / QK8_1) * sizeof(block_q8_1), stream, q8_slot);
             }
