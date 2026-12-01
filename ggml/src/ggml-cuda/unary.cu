@@ -328,6 +328,31 @@ static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k,
 }
 
 template <float (*op)(float)>
+static __global__ void unary_gated_q8_1_f32_kernel(
+        const float * __restrict__ x,
+        const float * __restrict__ g,
+        float * __restrict__ dst,
+        block_q8_1 * __restrict__ q8_1_dst,
+        const int64_t k4,
+        const int64_t nc4,
+        const int64_t o0_4,
+        const int64_t o1_4) {
+    const int64_t idx4 = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (idx4 >= k4) {
+        return;
+    }
+    const int64_t row  = idx4 / nc4;
+    const int64_t col4 = idx4 - row * nc4;
+    const float4 xv = ((const float4 *) x)[row * o0_4 + col4];
+    const float4 gv = ((const float4 *) g)[row * o1_4 + col4];
+    const float4 rv = make_float4(op(xv.x) * gv.x, op(xv.y) * gv.y, op(xv.z) * gv.z, op(xv.w) * gv.w);
+    ((float4 *) dst)[idx4] = rv;
+    if (q8_1_dst != nullptr) {
+        store_q8_1_float4(q8_1_dst + row * (nc4 >> 3), (int) col4, rv);
+    }
+}
+
+template <float (*op)(float)>
 void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -739,9 +764,47 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
                              (nv_bfloat16 *) mul_node->data, k, nc,
                              unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
     } else {
-        unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
-                             (float *) mul_node->data, k, nc,
-                             unary_stride / sizeof(float), other_stride / sizeof(float), stream);
+        const int64_t o0    = unary_stride / sizeof(float);
+        const int64_t o1    = other_stride / sizeof(float);
+        const int64_t nrows = ggml_nrows(mul_node);
+        const bool can_vec  = ggml_is_contiguous(mul_node)
+            && (nc % MATRIX_ROW_PADDING == 0)
+            && (o0 % 4 == 0) && (o1 % 4 == 0)
+            && ((((uintptr_t) unary_src->data | (uintptr_t) other_src->data | (uintptr_t) mul_node->data) & 15) == 0);
+        if (can_vec) {
+            int q8_slot = 0;
+            block_q8_1 * q8_1_d = nullptr;
+            if (nrows <= 8) {
+                q8_slot = ctx.pick_q8_1_cache_slot(mul_node->data);
+                q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf((size_t) (k / QK8_1) * sizeof(block_q8_1), stream, q8_slot);
+            }
+            const int64_t k4 = k / 4;
+            const int64_t num_blocks = (k4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+            unary_gated_q8_1_f32_kernel<op><<<(dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
+                (const float *) unary_src->data, (const float *) other_src->data,
+                (float *) mul_node->data, q8_1_d, k4, nc / 4, o0 / 4, o1 / 4);
+            if (q8_1_d != nullptr) {
+                auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];
+                cache.src_data        = mul_node->data;
+                cache.src_nbytes      = ggml_nbytes(mul_node);
+                cache.src_type        = mul_node->type;
+                cache.ne10            = mul_node->ne[0];
+                cache.ne11            = mul_node->ne[1];
+                cache.ne12            = mul_node->ne[2];
+                cache.ne13            = mul_node->ne[3];
+                cache.s11             = mul_node->nb[1] / sizeof(float);
+                cache.s12             = mul_node->nb[2] / sizeof(float);
+                cache.s13             = mul_node->nb[3] / sizeof(float);
+                cache.ne10_padded     = nc;
+                cache.flat_ne         = k;
+                cache.valid           = true;
+                cache.populated_in_op = true;
+                ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
+            }
+        } else {
+            unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
+                                 (float *) mul_node->data, k, nc, o0, o1, stream);
+        }
     }
 }
 

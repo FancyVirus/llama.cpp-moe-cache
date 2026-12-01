@@ -2773,7 +2773,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         uint32_t hit_streak     = 0;     // consecutive >0-accept verifications
         uint32_t cooldown_steps = 0;     // 1-token decode steps before next cold probe
         uint32_t cooldown_len   = 8;     // backs off 8 -> 16 -> 24 on repeated 0-accept probes
-        uint16_t cur_n_draft    = 2;     // start at 2 so 80-tok prompts ramp immediately
+        uint16_t cur_n_draft    = 1;     // cold-start at 1 to cut miss cost; ramps 1->3->5->6 on full accept
         uint16_t last_drafted   = 0;
 
         common_ngram_cache ngram_cache_context;
@@ -2862,7 +2862,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         sinfo.hit_streak     = 0;
         sinfo.cooldown_steps = 0;
         sinfo.cooldown_len   = 8;
-        sinfo.cur_n_draft    = std::min<uint16_t>(2, n_draft);
+        sinfo.cur_n_draft    = std::min<uint16_t>(1, n_draft);
         sinfo.last_drafted   = 0;
         sinfo.ngram_cache_context.clear();
     }
