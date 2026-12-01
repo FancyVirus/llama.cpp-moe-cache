@@ -278,6 +278,10 @@ void ggml_cuda_op_ssm_conv_state_d4(
             case 2: launch(silu_tag, std::integral_constant<int, 2>{}); break;
             case 3: launch(silu_tag, std::integral_constant<int, 3>{}); break;
             case 4: launch(silu_tag, std::integral_constant<int, 4>{}); break;
+            case 5: launch(silu_tag, std::integral_constant<int, 5>{}); break;
+            case 6: launch(silu_tag, std::integral_constant<int, 6>{}); break;
+            case 7: launch(silu_tag, std::integral_constant<int, 7>{}); break;
+            case 8: launch(silu_tag, std::integral_constant<int, 8>{}); break;
             default: GGML_ABORT("unsupported n_t in ggml_cuda_op_ssm_conv_state_d4");
         }
     };

@@ -7,7 +7,7 @@
 
 template <int N, typename T>
 __launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
-__global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, const float scale) {
+__global__ void fwht_cuda(const T * src, float * dst, block_q8_1 * __restrict__ q8_1_dst, const int64_t n_rows, const float scale) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
@@ -59,6 +59,23 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
         dst[i * warp_size + lane] = reg[i];
+    }
+    if constexpr (warp_size == QK8_1) {
+        if (q8_1_dst != nullptr) {
+            block_q8_1 * q8_row = q8_1_dst + r * el_w;
+#pragma unroll
+            for (int i = 0; i < el_w; ++i) {
+                const float v    = reg[i];
+                const float amax = warp_reduce_max<warp_size>(fabsf(v));
+                const float d    = amax / 127.0f;
+                const int   q    = d > 1e-38f ? __float2int_rn(v / d) : 0;
+                const int   qsum = warp_reduce_sum<warp_size>(q);
+                q8_row[i].qs[lane] = (int8_t) q;
+                if (lane == 0) {
+                    q8_row[i].ds = make_half2(__float2half(d), __float2half(d * (float) qsum));
+                }
+            }
+        }
     }
 }
 
@@ -164,21 +181,41 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
 
     const float scale = 1 / sqrtf(n);
 
-    switch (n) {
-        case 64:
-            ggml_cuda_kernel_launch(fwht_cuda<64, T>, launch_params, src_d, dst_d, rows, scale);
-            return true;
-        case 128:
-            ggml_cuda_kernel_launch(fwht_cuda<128, T>, launch_params, src_d, dst_d, rows, scale);
-            return true;
-        case 256:
-            ggml_cuda_kernel_launch(fwht_cuda<256, T>, launch_params, src_d, dst_d, rows, scale);
-            return true;
-        case 512:
-            ggml_cuda_kernel_launch(fwht_cuda<512, T>, launch_params, src_d, dst_d, rows, scale);
-            return true;
-        default:
-            break;
+    if (n == 64 || n == 128 || n == 256 || n == 512) {
+        block_q8_1 * q8_1_d = nullptr;
+        int q8_slot = 0;
+        const int64_t total_ne = (int64_t) n * rows;
+        if (warp_size == QK8_1 && total_ne <= 16384 && (total_ne % QK8_1 == 0) && (total_ne % MATRIX_ROW_PADDING == 0)) {
+            const size_t q8_nbytes = (size_t) (total_ne / QK8_1) * sizeof(block_q8_1);
+            q8_slot = ctx.pick_q8_1_cache_slot(dst->data);
+            q8_1_d  = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream, q8_slot);
+        }
+        switch (n) {
+            case 64:  ggml_cuda_kernel_launch(fwht_cuda<64,  T>, launch_params, src_d, dst_d, q8_1_d, rows, scale); break;
+            case 128: ggml_cuda_kernel_launch(fwht_cuda<128, T>, launch_params, src_d, dst_d, q8_1_d, rows, scale); break;
+            case 256: ggml_cuda_kernel_launch(fwht_cuda<256, T>, launch_params, src_d, dst_d, q8_1_d, rows, scale); break;
+            case 512: ggml_cuda_kernel_launch(fwht_cuda<512, T>, launch_params, src_d, dst_d, q8_1_d, rows, scale); break;
+            default: break;
+        }
+        if (q8_1_d != nullptr) {
+            auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];
+            cache.src_data        = dst->data;
+            cache.src_nbytes      = ggml_nbytes(dst);
+            cache.src_type        = dst->type;
+            cache.ne10            = dst->ne[0];
+            cache.ne11            = dst->ne[1];
+            cache.ne12            = dst->ne[2];
+            cache.ne13            = dst->ne[3];
+            cache.s11             = dst->nb[1] / sizeof(float);
+            cache.s12             = dst->nb[2] / sizeof(float);
+            cache.s13             = dst->nb[3] / sizeof(float);
+            cache.ne10_padded     = dst->ne[0];
+            cache.flat_ne         = total_ne;
+            cache.valid           = true;
+            cache.populated_in_op = true;
+            ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
+        }
+        return true;
     }
 
     // wide blocks: one row per thread block

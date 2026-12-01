@@ -1554,7 +1554,20 @@ struct ggml_backend_cuda_context {
     static constexpr int Q8_1_CACHE_SLOTS = 2;
     q8_1_cache_entry q8_1_cache[GGML_CUDA_MAX_STREAMS][Q8_1_CACHE_SLOTS];
     int              q8_1_cache_mru[GGML_CUDA_MAX_STREAMS] = {};
+    uint32_t *       router_done_cnt[GGML_CUDA_MAX_STREAMS] = {};
     bool in_concurrent_event = false;
+
+    uint32_t * ensure_router_done_cnt(cudaStream_t stream) {
+        uint32_t * & ptr = router_done_cnt[curr_stream_no];
+        if (ptr != nullptr) { return ptr; }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        CUDA_CHECK(cudaMalloc(&ptr, sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemsetAsync(ptr, 0, sizeof(uint32_t), stream));
+        return ptr;
+    }
 
     int pick_q8_1_cache_slot(const void * src_data = nullptr) const {
         const auto & slots = q8_1_cache[curr_stream_no];
@@ -1609,7 +1622,7 @@ struct ggml_backend_cuda_context {
         if (!dst || !dst->data) {
             return;
         }
-        const bool conservative = (dst->view_src != nullptr || !ggml_is_contiguous(dst));
+        const bool conservative = !ggml_is_contiguous(dst);
         const uintptr_t d0 = (uintptr_t) dst->data;
         const uintptr_t d1 = d0 + ggml_nbytes(dst);
         for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
@@ -1641,6 +1654,7 @@ struct ggml_cuda_mm_fusion_args_host {
     ggml_prec prec_src1 = GGML_PREC_UNDEFINED; // src1 precision requested by the fused MUL_MATs (MMQ)
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
+    const ggml_tensor * shared_src1 = nullptr;
     ggml_tensor * shared_dst = nullptr;
     // Multi-output sibling MUL_MAT fusion
     int                 multi_n = 0;
@@ -1660,6 +1674,7 @@ struct ggml_cuda_mm_fusion_args_device {
     float glu_limit = 0.0f;
     const void * shared_up = nullptr;
     const void * shared_gate = nullptr;
+    const void * shared_vy = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
     // Multi-output sibling MUL_MAT fusion (ncols_dst == 1, !has_fusion)
