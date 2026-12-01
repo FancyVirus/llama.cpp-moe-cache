@@ -1593,6 +1593,9 @@ void llm_graph_result::reset() {
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
     t_sampled.clear();
+    t_sampled_pre_prob.clear();
+    t_sampled_top1_id.clear();
+    t_sampled_top1_prob.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
@@ -1887,6 +1890,25 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     if (w == model.output && loras->empty() && get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr) {
         auto [n_head, tail_start, n_tail] = llama_lm_head_shortlist(model.vocab);
+        if (moe_cache != nullptr && moe_cache->is_draft_mode()) {
+            static const int64_t draft_sl = [] {
+                const char * v = getenv("LLAMA_DRAFT_LM_HEAD_SHORTLIST");
+                return v && *v ? (int64_t) atoll(v) : 0;
+            }();
+            if (draft_sl > 0 && draft_sl < n_head) {
+                n_head = draft_sl;
+                if (n_tail == 0) {
+                    const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
+                    const int64_t min_special = std::min<int64_t>({
+                        model.vocab.token_eos() >= 0 ? (int64_t) model.vocab.token_eos() : n_vocab,
+                        model.vocab.token_eot() >= 0 ? (int64_t) model.vocab.token_eot() : n_vocab,
+                        n_vocab - 320
+                    });
+                    tail_start = std::max<int64_t>(n_head, min_special & ~31LL);
+                    n_tail = n_vocab - tail_start;
+                }
+            }
+        }
         if (n_head < tail_start) {
             const int64_t ne0 = w->ne[0];
             const size_t  nb1 = w->nb[1];
@@ -2453,8 +2475,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         return k;
     }();
+    if (selected_experts_in == nullptr && moe_cache != nullptr && moe_cache->is_draft_mode()) {
+        static const int32_t draft_skip_mod = [] {
+            const char * v = getenv("LLAMA_SELF_SPEC_DRAFT_SKIP_MOD");
+            return v && *v ? std::max(0, atoi(v)) : 0;
+        }();
+        if (draft_skip_mod >= 2 && il >= 2 && il < (int32_t) hparams.n_layer() - 6 && (il % draft_skip_mod) == 1) {
+            return ggml_scale(ctx0, cur, 0.0f);
+        }
+        static const int32_t draft_topk = [] {
+            const char * v = getenv("LLAMA_SELF_SPEC_DRAFT_TOPK");
+            return v && *v ? std::max(0, atoi(v)) : 0;
+        }();
+        if (draft_topk > 0 && draft_topk < n_expert_used) {
+            n_expert_used = draft_topk;
+        }
+    }
     if (selected_experts_in == nullptr && moe_cache != nullptr && n_tokens <= moe_cache->supergraph_max_tok() &&
-            il >= 0 && il < (int) sg_topk_arr.size() && moe_cache->is_supergraph(il) &&
+            il >= 0 && il < (int) sg_topk_arr.size() && moe_cache->is_supergraph(il) && !moe_cache->is_full_resident(il) &&
             sg_topk_arr[(size_t) il] > 0 && sg_topk_arr[(size_t) il] < n_expert_used) {
         n_expert_used = sg_topk_arr[(size_t) il];
     }
@@ -2476,8 +2514,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (moe_cache != nullptr && moe_cache->is_supergraph(il)) {
         if (ggml_tensor * dst = moe_cache->sg_logits_dst(il); dst != nullptr && dst->ne[0] == n_expert) {
             if (n_tokens == 1) {
-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, logits, dst));
-            } else {
+                if (moe_cache->sg_decode_refresh_enabled()) {
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, logits, dst));
+                }
+            } else if ((int64_t) n_outputs < n_tokens || n_tokens > moe_cache->supergraph_max_tok()) {
                 ggml_tensor * p = gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID
                     ? ggml_sigmoid(ctx0, logits) : ggml_soft_max(ctx0, logits);
                 ggml_tensor * s = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, p)));
@@ -2614,7 +2654,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 const char * v = getenv("LLAMA_MOE_CACHE_SG_DAMP");
                 return v && *v ? std::max(0.0f, (float) atof(v)) : 0.35f;
             }();
-            const float clamp_lo = (moe_cache != nullptr && n_tokens <= moe_cache->supergraph_max_tok() && moe_cache->is_supergraph(il) && sg_damp > 0.0f)
+            const float clamp_lo = (moe_cache != nullptr && n_tokens <= moe_cache->supergraph_max_tok() &&
+                                    moe_cache->is_supergraph(il) && !moe_cache->is_full_resident(il) && sg_damp > 0.0f)
                 ? sg_damp : 6.103515625e-5f;
             weights_sum = ggml_clamp(ctx0, weights_sum, clamp_lo, INFINITY);
         }
@@ -4872,6 +4913,9 @@ void llm_graph_context::build_sampling() const {
     }
 
     res->t_sampled.resize(n_rows, nullptr);
+    res->t_sampled_pre_prob.resize(n_rows, nullptr);
+    res->t_sampled_top1_id.resize(n_rows, nullptr);
+    res->t_sampled_top1_prob.resize(n_rows, nullptr);
     res->t_sampled_probs.resize(n_rows, nullptr);
     res->t_sampled_logits.resize(n_rows, nullptr);
     res->t_candidates.resize(n_rows, nullptr);
@@ -4904,6 +4948,15 @@ void llm_graph_context::build_sampling() const {
             ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
             ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
 
+            // Compute pre-sampling softmax/argmax BEFORE backend_apply (penalties can mutate logits_seq in-place)
+            ggml_tensor * probs_pre = ggml_soft_max(ctx0, logits_seq);
+            ggml_tensor * probs_2d  = ggml_reshape_2d(ctx0, probs_pre, 1, logits_seq->ne[0]);
+            ggml_tensor * top1_id   = ggml_argmax(ctx0, logits_seq);
+            ggml_tensor * top1_prob = ggml_get_rows(ctx0, probs_2d, top1_id);
+            outs[1] = probs_pre; ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+            outs[1] = top1_id;   ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+            outs[1] = top1_prob; ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+
             struct llama_sampler_data data = {
                 /*.logits       =*/ logits_seq,
                 /*.probs        =*/ nullptr,
@@ -4925,6 +4978,17 @@ void llm_graph_context::build_sampling() const {
                 }
                 outs[1] = data.sampled;
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+
+                ggml_tensor * pre_prob = ggml_get_rows(ctx0, probs_2d, data.sampled);
+                res->t_sampling_all.push_back(pre_prob);
+                res->t_sampling_all.push_back(top1_id);
+                res->t_sampling_all.push_back(top1_prob);
+                if (active) {
+                    res->t_sampled_pre_prob[row]  = pre_prob;
+                    res->t_sampled_top1_id[row]   = top1_id;
+                    res->t_sampled_top1_prob[row] = top1_prob;
+                }
+                outs[1] = pre_prob;  ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
             }
 
             if (data.probs != nullptr) {

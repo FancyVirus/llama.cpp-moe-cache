@@ -60,6 +60,10 @@ static llama_token get_token(const std::vector<llama_token> & inp, const std::ve
 // Allow high-confidence within-context 1->1 bigrams (>=85%) while keeping cross-prompt strict[0] off.
 constexpr int    draft_min_sample_size_lax[LLAMA_NGRAM_MAX] = {  8,  3,  2,  1};
 constexpr int        draft_min_percent_lax[LLAMA_NGRAM_MAX] = { 85, 70, 55, 50};
+constexpr int    draft_min_sample_size_fast[LLAMA_NGRAM_MAX] = {  2,  1,  1,  1};
+constexpr int        draft_min_percent_fast[LLAMA_NGRAM_MAX] = { 50, 40, 35, 30};
+constexpr int      draft_min_sample_size_hp[LLAMA_NGRAM_MAX] = {999,  4,  2,  2};
+constexpr int          draft_min_percent_hp[LLAMA_NGRAM_MAX] = { 95, 85, 80, 80};
 constexpr int draft_min_sample_size_strict[LLAMA_NGRAM_MAX] = {999,  3,  2,  1};
 constexpr int     draft_min_percent_strict[LLAMA_NGRAM_MAX] = { 95, 80, 66, 95};
 
@@ -179,12 +183,18 @@ void common_ngram_cache_draft(
             }
             ngrams_cd.push_back(ngram_cd);
         }
+        static const bool fast_ngram = [] { const char * v = getenv("LLAMA_SPEC_NGRAM_FAST"); return v && atoi(v) != 0; }();
+        static const bool hp_ngram   = [] { const char * v = getenv("LLAMA_SPEC_NGRAM_HIGH_PREC"); return v && atoi(v) != 0; }();
+        const int * min_sz_lax  = hp_ngram ? draft_min_sample_size_hp : (fast_ngram ? draft_min_sample_size_fast : draft_min_sample_size_lax);
+        const int * min_pct_lax = hp_ngram ? draft_min_percent_hp     : (fast_ngram ? draft_min_percent_fast     : draft_min_percent_lax);
+        const int * min_sz_dyn  = hp_ngram ? draft_min_sample_size_hp : draft_min_sample_size_strict;
+        const int * min_pct_dyn = hp_ngram ? draft_min_percent_hp     : draft_min_percent_strict;
         const int thresh_off = eff_min - ngram_min;
         if (drafted_token == LLAMA_TOKEN_NULL) {
-            drafted_token = try_draft(nc_context, ngrams_cd, part_static, draft_min_sample_size_lax + thresh_off, draft_min_percent_lax + thresh_off);
+            drafted_token = try_draft(nc_context, ngrams_cd, part_static, min_sz_lax + thresh_off, min_pct_lax + thresh_off);
         }
         if (drafted_token == LLAMA_TOKEN_NULL) {
-            drafted_token = try_draft(nc_dynamic, ngrams_cd, part_static, draft_min_sample_size_strict + thresh_off, draft_min_percent_strict + thresh_off);
+            drafted_token = try_draft(nc_dynamic, ngrams_cd, part_static, min_sz_dyn + thresh_off, min_pct_dyn + thresh_off);
         }
         if (drafted_token == LLAMA_TOKEN_NULL && !nc_static.empty()) {
             // 3-gram-only static match (no noisy 2-gram static fallback)

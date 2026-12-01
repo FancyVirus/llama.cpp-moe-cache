@@ -187,6 +187,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_SELF_DRAFT,     // model-agnostic pure-GPU self-speculative decoding on target context
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -443,6 +444,12 @@ struct common_params_speculative {
                 case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE: {
                     const char * v = getenv("LLAMA_SPEC_NGRAM_CACHE_NDRAFT");
                     const uint32_t nd = (v && *v) ? (uint32_t) std::max(1, std::min(16, atoi(v))) : 8u;
+                    n = std::max<uint32_t>(n, nd);
+                    break;
+                }
+                case COMMON_SPECULATIVE_TYPE_SELF_DRAFT: {
+                    const char * v = getenv("LLAMA_SELF_SPEC_NDRAFT");
+                    const uint32_t nd = (v && *v) ? (uint32_t) std::max(1, std::min(8, atoi(v))) : 6u;
                     n = std::max<uint32_t>(n, nd);
                     break;
                 }

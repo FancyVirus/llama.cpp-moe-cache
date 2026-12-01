@@ -1518,23 +1518,29 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
 
-    // Online F32 -> Q8_0 quantization of MoE router gates at load (LLAMA_MOE_ROUTER_Q8=1, model-agnostic)
-    static const bool router_q8 = [] {
+    // Online F32 -> Q8_0 (or Q4_K on middle layers) quantization of MoE router gates at load (LLAMA_MOE_ROUTER_Q8=1|q4_k, model-agnostic)
+    static const int router_q_mode = [] {
         const char * v = getenv("LLAMA_MOE_ROUTER_Q8");
-        return v && atoi(v) != 0;
+        if (!v || !*v) { return 0; }
+        if (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0) { return 2; }
+        return atoi(v) != 0 ? 1 : 0;
     }();
-    if (router_q8 && tn.tensor == LLM_TENSOR_FFN_GATE_INP && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
-            t_meta.type == GGML_TYPE_F32 && (t_meta.ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0)) {
-        t_meta.type  = GGML_TYPE_Q8_0;
-        t_meta.nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
-        t_meta.nb[1] = ggml_row_size(GGML_TYPE_Q8_0, t_meta.ne[0]);
-        t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
-        t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
+    if (router_q_mode > 0 && tn.tensor == LLM_TENSOR_FFN_GATE_INP && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+            t_meta.type == GGML_TYPE_F32) {
+        const ggml_type rqt = (router_q_mode == 2 && tn.bid >= 4 && tn.bid <= 41) ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0;
+        if (t_meta.ne[0] % ggml_blck_size(rqt) == 0) {
+            t_meta.type  = rqt;
+            t_meta.nb[0] = ggml_type_size(rqt);
+            t_meta.nb[1] = ggml_row_size(rqt, t_meta.ne[0]);
+            t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
+            t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
+        }
     }
 
-    // Online Q6_K/Q8_0 -> Q5_K/Q4_K down-quantization of LM head (LLAMA_LM_HEAD_QUANT=q4_k|q5_k, model-agnostic)
+    // Online Q6_K/Q8_0 -> Q5_K/Q4_K/Q3_K down-quantization of LM head (LLAMA_LM_HEAD_QUANT=q3_k|q4_k|q5_k, model-agnostic)
     static const ggml_type lm_head_quant = [] {
         const char * v = getenv("LLAMA_LM_HEAD_QUANT");
+        if (v && (strcmp(v, "q3_k") == 0 || strcmp(v, "Q3_K") == 0)) { return GGML_TYPE_Q3_K; }
         if (v && (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0)) { return GGML_TYPE_Q4_K; }
         if (v && (strcmp(v, "q5_k") == 0 || strcmp(v, "Q5_K") == 0)) { return GGML_TYPE_Q5_K; }
         return GGML_TYPE_COUNT;
@@ -1549,10 +1555,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
     }
 
-    // Online dense projection compression (LLAMA_DENSE_QUANT_MID=q3_k|q4_k, LLAMA_DENSE_QUANT_LAYERS=lo,hi, model-agnostic)
+    // Online dense projection compression (LLAMA_DENSE_QUANT_MID=q3_k|q3_k_noout|q3_k_inproj|q4_k, LLAMA_DENSE_QUANT_LAYERS=lo,hi, model-agnostic)
+    static const bool dense_mid_noout = [] {
+        const char * v = getenv("LLAMA_DENSE_QUANT_MID");
+        return v && (strcmp(v, "q3_k_noout") == 0 || strcmp(v, "Q3_K_NOOUT") == 0);
+    }();
+    static const bool dense_mid_inproj = [] {
+        const char * v = getenv("LLAMA_DENSE_QUANT_MID");
+        return v && (strcmp(v, "q3_k_inproj") == 0 || strcmp(v, "Q3_K_INPROJ") == 0);
+    }();
     static const ggml_type dense_mid_quant = [] {
         const char * v = getenv("LLAMA_DENSE_QUANT_MID");
-        if (v && (strcmp(v, "q3_k") == 0 || strcmp(v, "Q3_K") == 0)) { return GGML_TYPE_Q3_K; }
+        if (v && (strcmp(v, "q3_k") == 0 || strcmp(v, "Q3_K") == 0 || strcmp(v, "q3_k_noout") == 0 || strcmp(v, "Q3_K_NOOUT") == 0 ||
+                  strcmp(v, "q3_k_inproj") == 0 || strcmp(v, "Q3_K_INPROJ") == 0)) { return GGML_TYPE_Q3_K; }
         if (v && (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0)) { return GGML_TYPE_Q4_K; }
         return GGML_TYPE_COUNT;
     }();
@@ -1565,8 +1580,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }();
     if (dense_mid_quant != GGML_TYPE_COUNT && tn.bid >= dense_mid_lo && tn.bid <= dense_mid_hi &&
             tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
-            (tn.tensor == LLM_TENSOR_ATTN_QKV || tn.tensor == LLM_TENSOR_ATTN_GATE || tn.tensor == LLM_TENSOR_SSM_OUT ||
-             tn.tensor == LLM_TENSOR_ATTN_Q || tn.tensor == LLM_TENSOR_ATTN_K || tn.tensor == LLM_TENSOR_ATTN_V || tn.tensor == LLM_TENSOR_ATTN_OUT) &&
+            (tn.tensor == LLM_TENSOR_ATTN_QKV || tn.tensor == LLM_TENSOR_ATTN_GATE || tn.tensor == LLM_TENSOR_ATTN_Q ||
+             (!dense_mid_inproj && (tn.tensor == LLM_TENSOR_SSM_BETA_ALPHA || tn.tensor == LLM_TENSOR_ATTN_K || tn.tensor == LLM_TENSOR_ATTN_V ||
+              (!dense_mid_noout && (tn.tensor == LLM_TENSOR_SSM_OUT || tn.tensor == LLM_TENSOR_ATTN_OUT))))) &&
             (t_meta.type == GGML_TYPE_Q4_K || t_meta.type == GGML_TYPE_Q5_K || t_meta.type == GGML_TYPE_Q6_K || t_meta.type == GGML_TYPE_Q8_0) &&
             t_meta.type != dense_mid_quant &&
             (t_meta.ne[0] % ggml_blck_size(dense_mid_quant) == 0)) {
@@ -1577,9 +1593,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
     }
 
-    // Online shared-expert down-quantization (LLAMA_SHEXP_QUANT=q4_k|q3_k, model-agnostic)
+    // Online shared-expert down-quantization (LLAMA_SHEXP_QUANT=q4_k|q3_k|q2_k, model-agnostic)
     static const ggml_type shexp_quant = [] {
         const char * v = getenv("LLAMA_SHEXP_QUANT");
+        if (v && (strcmp(v, "q2_k") == 0 || strcmp(v, "Q2_K") == 0)) { return GGML_TYPE_Q2_K; }
         if (v && (strcmp(v, "q3_k") == 0 || strcmp(v, "Q3_K") == 0)) { return GGML_TYPE_Q3_K; }
         if (v && (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0)) { return GGML_TYPE_Q4_K; }
         return GGML_TYPE_COUNT;
@@ -1587,7 +1604,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (shexp_quant != GGML_TYPE_COUNT && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
             (tn.tensor == LLM_TENSOR_FFN_DOWN_SHEXP || tn.tensor == LLM_TENSOR_FFN_GATE_SHEXP || tn.tensor == LLM_TENSOR_FFN_UP_SHEXP) &&
             (t_meta.type == GGML_TYPE_Q5_K || t_meta.type == GGML_TYPE_Q6_K || t_meta.type == GGML_TYPE_Q8_0 ||
-             (shexp_quant == GGML_TYPE_Q3_K && t_meta.type == GGML_TYPE_Q4_K)) &&
+             ((shexp_quant == GGML_TYPE_Q3_K || shexp_quant == GGML_TYPE_Q2_K) && t_meta.type == GGML_TYPE_Q4_K)) &&
             t_meta.type != shexp_quant &&
             (t_meta.ne[0] % ggml_blck_size(shexp_quant) == 0)) {
         t_meta.type  = shexp_quant;

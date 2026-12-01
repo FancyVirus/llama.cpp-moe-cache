@@ -165,12 +165,25 @@ llama_model_qwen3next::graph::graph(const llm_graph_params & params) :
     };
     static const std::vector<uint8_t> skip_layers = parse_layer_mask("LLAMA_QWEN3NEXT_SKIP_LAYERS");
     static const std::vector<uint8_t> skip_ffn    = parse_layer_mask("LLAMA_QWEN3NEXT_SKIP_FFN");
+    static const int32_t draft_gdn_skip_mod = [] {
+        const char * v = getenv("LLAMA_DRAFT_GDN_SKIP_MOD");
+        return v && *v ? std::max(0, atoi(v)) : 0;
+    }();
+    static const int32_t draft_ffn_skip_mod = [] {
+        const char * v = getenv("LLAMA_DRAFT_FFN_SKIP_MOD");
+        return v && *v ? std::max(0, atoi(v)) : 0;
+    }();
+    const bool is_draft = (moe_cache != nullptr && moe_cache->is_draft_mode());
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
         if (il < (int) skip_layers.size() && skip_layers[il]) {
+            continue;
+        }
+        if (is_draft && draft_gdn_skip_mod >= 2 && hparams.is_recr(il) &&
+            il >= 8 && il <= n_layer - 10 && (il % draft_gdn_skip_mod) == 0) {
             continue;
         }
 
@@ -199,7 +212,9 @@ llama_model_qwen3next::graph::graph(const llm_graph_params & params) :
         cur = ggml_add(ctx0, cur, inpSA);
         cb(cur, "attn_residual", il);
 
-        if (!(il < (int) skip_ffn.size() && skip_ffn[il])) {
+        const bool skip_this_ffn = (il < (int) skip_ffn.size() && skip_ffn[il]) ||
+            (is_draft && draft_ffn_skip_mod >= 2 && il >= 4 && il <= n_layer - 8 && (il % draft_ffn_skip_mod) == 1);
+        if (!skip_this_ffn) {
             // Save the tensor before post-attention norm for residual connection
             ggml_tensor * ffn_residual = cur;
 
@@ -442,6 +457,7 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
 
     ggml_tensor * mixed_ba = build_lora_mm(model.layers[il].ssm_beta_alpha, cur);
     cb(mixed_ba, "linear_attn_mixed_ba", il);
+    ggml_build_forward_expand(gf, mixed_ba);
 
     // Reshape mixed_ba: [batch, seq_len, hidden_size] -> [batch, seq_len, num_k_heads, 2*num_v_heads/num_k_heads]
     int64_t       ba_new_dim        = 2 * num_v_heads / num_k_heads;
@@ -474,13 +490,8 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
     ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
     cb(gate, "gate", il);
 
-    // Expand a before beta so beta and alpha (CONT(a)) are adjacent for GDN beta+alpha dual-output fusion
-    ggml_build_forward_expand(gf, a);
-    ggml_build_forward_expand(gf, beta);
-    ggml_build_forward_expand(gf, gate);
-
-    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
-    gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+    ggml_tensor * beta_4d = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+    ggml_tensor * gate_4d = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
 
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
@@ -531,11 +542,16 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
     cb(k_conv, "k_conv", il);
     cb(v_conv, "v_conv", il);
 
-    // Expand views & state before q/k L2-norm + repeat so pre-delta L2+repeat+GDN fusion sees a contiguous chain
+    // Expand views & state before beta/gate + q/k L2-norm + repeat so GDN fusion sees a contiguous chain
     ggml_build_forward_expand(gf, v_conv);
     ggml_build_forward_expand(gf, state);
+    ggml_build_forward_expand(gf, a);
     ggml_build_forward_expand(gf, beta);
     ggml_build_forward_expand(gf, gate);
+    ggml_build_forward_expand(gf, beta_4d);
+    ggml_build_forward_expand(gf, gate_4d);
+    beta = beta_4d;
+    gate = gate_4d;
 
 
     const float eps_norm = hparams.f_norm_rms_eps;
@@ -578,6 +594,7 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
 
     // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
     ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
+    ggml_build_forward_expand(gf, z_2d);
 
     // Apply gated normalization: self.norm(core_attn_out, z)
     ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);

@@ -1744,9 +1744,15 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     auto cparams = llama_context_default_params();
 
     cparams.n_ctx             = params.n_ctx;
-    cparams.n_seq_max         = params.n_parallel;
+    const bool has_self_draft = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_SELF_DRAFT) != params.speculative.types.end();
+    const bool has_adapt_edge = [] { const char * v = getenv("LLAMA_ADAPTIVE_EDGE_PMIN"); return v && *v && atof(v) > 0.0; }();
+    const bool need_scratch_seq = has_self_draft || has_adapt_edge;
+    cparams.n_seq_max         = params.n_parallel + (need_scratch_seq ? 1 : 0);
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+    if (need_scratch_seq && cparams.n_outputs_max > 0) {
+        cparams.n_outputs_max = std::max<uint32_t>(cparams.n_outputs_max, cparams.n_seq_max);
+    }
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
     cparams.n_ubatch          = params.n_ubatch;
@@ -1771,7 +1777,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
-    cparams.kv_unified        = params.kv_unified;
+    cparams.kv_unified        = params.kv_unified || need_scratch_seq;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

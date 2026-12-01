@@ -104,7 +104,7 @@ static __device__ __forceinline__ void store_q8_1_float4(block_q8_1 * __restrict
     amax = fmaxf(amax, __shfl_xor_sync(mask8, amax, 2, 8));
     amax = fmaxf(amax, __shfl_xor_sync(mask8, amax, 1, 8));
     const float d  = amax / 127.0f;
-    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const float id = (d > 1e-38f) ? (1.0f / d) : 0.0f;
     const int q0 = __float2int_rn(v.x * id);
     const int q1 = __float2int_rn(v.y * id);
     const int q2 = __float2int_rn(v.z * id);

@@ -82,7 +82,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"self-draft",     COMMON_SPECULATIVE_TYPE_SELF_DRAFT}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -2856,13 +2857,14 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         if (!sinfo.ngram_cache_context.empty() && sinfo.ngram_cache_dynamic.size() < 65536) {
             common_ngram_cache_merge(sinfo.ngram_cache_dynamic, sinfo.ngram_cache_context);
         }
+        static const bool fast_ngram = [] { const char * v = getenv("LLAMA_SPEC_NGRAM_FAST"); return v && atoi(v) != 0; }();
         sinfo.cache_size     = 0;
-        sinfo.ema_acc        = 0.25f;
+        sinfo.ema_acc        = fast_ngram ? 1.0f : 0.25f;
         sinfo.miss_streak    = 0;
         sinfo.hit_streak     = 0;
         sinfo.cooldown_steps = 0;
-        sinfo.cooldown_len   = 16;
-        sinfo.cur_n_draft    = std::min<uint16_t>(1, n_draft);
+        sinfo.cooldown_len   = fast_ngram ? 2 : 16;
+        sinfo.cur_n_draft    = std::min<uint16_t>(fast_ngram ? 4 : 1, n_draft);
         sinfo.last_drafted   = 0;
         sinfo.ngram_cache_context.clear();
     }
@@ -2954,20 +2956,170 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                 sinfo.cooldown_len = std::max<uint32_t>(8u, sinfo.cooldown_len / 2);
             }
         } else {
+            static const bool fast_ngram = [] { const char * v = getenv("LLAMA_SPEC_NGRAM_FAST"); return v && atoi(v) != 0; }();
             sinfo.hit_streak = 0;
             sinfo.miss_streak++;
-            sinfo.cur_n_draft = std::max<uint16_t>(1, sinfo.cur_n_draft - 1);
-            const uint32_t miss_limit = (sinfo.ema_acc < 0.25f)
+            sinfo.cur_n_draft = std::max<uint16_t>(fast_ngram ? 2 : 1, sinfo.cur_n_draft - 1);
+            const uint32_t miss_limit = fast_ngram ? 4u : ((sinfo.ema_acc < 0.25f)
                 ? 1u
-                : (sinfo.ema_acc < 0.50f ? 2u : 3u);
+                : (sinfo.ema_acc < 0.50f ? 2u : 3u));
             if (sinfo.miss_streak >= miss_limit) {
                 sinfo.cooldown_steps = sinfo.cooldown_len;
-                sinfo.cooldown_len   = std::min<uint32_t>(sinfo.cooldown_len * 2, 64);
+                sinfo.cooldown_len   = std::min<uint32_t>(sinfo.cooldown_len * 2, fast_ngram ? 4u : 64u);
                 sinfo.miss_streak    = 0;
-                sinfo.cur_n_draft    = 1;
+                sinfo.cur_n_draft    = fast_ngram ? 2 : 1;
             }
         }
         sinfo.last_drafted = 0;
+    }
+};
+
+struct common_speculative_impl_self_draft : public common_speculative_impl {
+    llama_context * ctx_tgt = nullptr;
+    const llama_vocab * vocab = nullptr;
+    int32_t n_vocab = 0;
+    llama_seq_id seq_dft = -1;
+    uint16_t n_draft = 6;
+    float p_min = 0.0f;
+
+    struct seq_info {
+        uint16_t cur_n_draft = 4;
+        uint16_t last_drafted = 0;
+        float    ema_acc = 2.0f;
+    };
+    std::vector<seq_info> sinfos;
+    llama_batch batch = {};
+
+    common_speculative_impl_self_draft(const common_params_speculative & params, uint32_t n_seq, uint16_t n_draft_in)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SELF_DRAFT, n_seq, n_draft_in)
+        , ctx_tgt(params.draft.ctx_tgt)
+        , n_draft(n_draft_in)
+        , sinfos(n_seq) {
+        if (ctx_tgt) {
+            vocab   = llama_model_get_vocab(llama_get_model(ctx_tgt));
+            n_vocab = llama_vocab_n_tokens(vocab);
+            seq_dft = (llama_seq_id) (llama_n_seq_max(ctx_tgt) - 1);
+        }
+        const char * vp = getenv("LLAMA_SELF_SPEC_PMIN");
+        p_min = (vp && *vp) ? std::max(0.0f, std::min(1.0f, (float) atof(vp))) : 0.35f;
+        for (auto & s : sinfos) {
+            s.cur_n_draft = std::min<uint16_t>(4, n_draft);
+        }
+        batch = llama_batch_init(1, 0, 1);
+    }
+
+    ~common_speculative_impl_self_draft() override {
+        llama_batch_free(batch);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        auto & s = sinfos[seq_id];
+        s.cur_n_draft  = std::min<uint16_t>(4, n_draft);
+        s.last_drafted = 0;
+        s.ema_acc      = 2.0f;
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        if (!ctx_tgt || !vocab || seq_dft < (llama_seq_id) n_seq) {
+            return;
+        }
+        auto * mem = llama_get_memory(ctx_tgt);
+        if (!mem) {
+            return;
+        }
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            auto & sinfo = sinfos[seq_id];
+            const int32_t k_max = std::min<int32_t>(sinfo.cur_n_draft, dp.n_max > 0 ? dp.n_max : n_draft);
+            if (k_max <= 0) {
+                continue;
+            }
+
+            dp.result->clear();
+            if (dp.result_q) {
+                dp.result_q->clear();
+            }
+
+            // GPU CoW fork of seq_id -> scratch seq_dft (zero CPU checkpoints, seq_id untouched)
+            llama_memory_seq_rm(mem, seq_dft, -1, -1);
+            llama_memory_seq_cp(mem, seq_id, seq_dft, -1, -1);
+            llama_set_draft_mode(ctx_tgt, true);
+
+            llama_token cur_tok = dp.id_last;
+            llama_pos   cur_pos = dp.pos0;
+            for (int32_t i = 0; i < k_max; ++i) {
+                batch.n_tokens     = 1;
+                batch.token[0]     = cur_tok;
+                batch.pos[0]       = cur_pos;
+                batch.n_seq_id[0]  = 1;
+                batch.seq_id[0][0] = seq_dft;
+                batch.logits[0]    = true;
+
+                if (llama_decode(ctx_tgt, batch) != 0) {
+                    break;
+                }
+
+                const float * logits = llama_get_logits_ith(ctx_tgt, 0);
+                if (!logits) {
+                    break;
+                }
+                int32_t best_id = 0;
+                float best_val = logits[0];
+                float second_val = -1e30f;
+                for (int32_t v = 1; v < n_vocab; ++v) {
+                    const float x = logits[v];
+                    if (x > best_val) {
+                        second_val = best_val;
+                        best_val   = x;
+                        best_id    = v;
+                    } else if (x > second_val) {
+                        second_val = x;
+                    }
+                }
+                if (llama_vocab_is_eog(vocab, best_id)) {
+                    break;
+                }
+                // Fast confidence gate (2-way upper bound: p1 <= 1/(1 + exp(second - best)))
+                if (p_min > 0.0f) {
+                    const float p_approx = 1.0f / (1.0f + std::exp(second_val - best_val));
+                    if (p_approx < p_min && i > 0) {
+                        break;
+                    }
+                }
+                dp.result->push_back(best_id);
+                cur_tok = best_id;
+                cur_pos++;
+            }
+
+            llama_set_draft_mode(ctx_tgt, false);
+            llama_memory_seq_rm(mem, seq_dft, -1, -1);
+
+            if (!dp.result->empty()) {
+                sinfo.last_drafted = (uint16_t) dp.result->size();
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        auto & s = sinfos[seq_id];
+        if (is_other || s.last_drafted == 0) {
+            return;
+        }
+        s.ema_acc = 0.75f * s.ema_acc + 0.25f * (float) n_accepted;
+        if (n_accepted >= s.last_drafted) {
+            s.cur_n_draft = std::min<uint16_t>(s.cur_n_draft + 1, n_draft);
+        } else if (n_accepted == 0 && s.cur_n_draft > 1) {
+            s.cur_n_draft = std::max<uint16_t>(1, s.cur_n_draft - 1);
+        }
+        s.last_drafted = 0;
     }
 };
 
@@ -3045,6 +3197,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_SELF_DRAFT:     return "self-draft";
         default:                                     return "unknown";
     }
 }
@@ -3148,6 +3301,12 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
                 break;
+            case COMMON_SPECULATIVE_TYPE_SELF_DRAFT: {
+                const char * v = getenv("LLAMA_SELF_SPEC_NDRAFT");
+                const int32_t nd = (v && *v) ? std::max(1, std::min(8, atoi(v))) : 6;
+                n_max = std::max(n_max, nd);
+                break;
+            }
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
                 break;
@@ -3345,8 +3504,14 @@ common_speculative_init_result::common_speculative_init_result(
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
 
-    // the draft context holds as many tokens per sequence as the target context
+    // the draft context holds as many tokens per sequence as the target context (optionally capped via LLAMA_DRAFT_N_CTX)
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
+    if (const char * v = getenv("LLAMA_DRAFT_N_CTX"); v && *v) {
+        const uint32_t cap = (uint32_t) std::max(256, atoi(v));
+        if (cap < cparams.n_ctx) {
+            cparams.n_ctx = cap;
+        }
+    }
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?
@@ -3436,7 +3601,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3445,6 +3610,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SELF_DRAFT, params.draft.ctx_tgt != nullptr);
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
@@ -3551,6 +3717,12 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_SELF_DRAFT: {
+                const char * v = getenv("LLAMA_SELF_SPEC_NDRAFT");
+                const uint16_t nd = (v && *v) ? (uint16_t) std::max(1, std::min(8, atoi(v))) : 6u;
+                impls.push_back(std::make_unique<common_speculative_impl_self_draft>(config.params, n_seq, nd));
+                break;
+            }
             default:
                 break;
         }
@@ -3570,6 +3742,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_SELF_DRAFT:
                 return false;
             default:
                 return true;

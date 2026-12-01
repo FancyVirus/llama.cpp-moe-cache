@@ -999,6 +999,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+    ggml_cuda_set_device(device);
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
@@ -1016,6 +1017,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
     }
     for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+        if (router_done_cnt[j] != nullptr) {
+            CUDA_CHECK(cudaFree(router_done_cnt[j]));
+            router_done_cnt[j] = nullptr;
+        }
         for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
             if (q8_1_cache[j][k].buf != nullptr) {
                 CUDA_CHECK(cudaFree(q8_1_cache[j][k].buf));
@@ -3393,6 +3398,40 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            static const bool prof_ops = [] { const char * v = getenv("GGML_CUDA_PROFILE_OPS"); return v && atoi(v) != 0; }();
+            static int prof_calls = 0;
+            const bool do_prof = prof_ops && !use_cuda_graph && cgraph->n_nodes > 500 && (++prof_calls == 8);
+            struct prof_agg { double ms = 0.0; int cnt = 0; std::vector<float> v; };
+            std::unordered_map<std::string, prof_agg> prof_map;
+            cudaEvent_t pev0 = nullptr, pev1 = nullptr;
+            if (do_prof) {
+                cudaEventCreate(&pev0);
+                cudaEventCreate(&pev1);
+                int dumped = 0;
+                for (int di = 0; di < cgraph->n_nodes && dumped < 2; ++di) {
+                    if (cgraph->nodes[di]->op == GGML_OP_MUL_MAT_ID) {
+                        fprintf(stderr, "\n--- SAMPLE MOE NODES at i=%d ---\n", di);
+                        for (int dj = std::max(0, di - 4); dj < std::min(cgraph->n_nodes, di + 34); ++dj) {
+                            const ggml_tensor * t = cgraph->nodes[dj];
+                            fprintf(stderr, "  [%4d] %-14s %-32s ne=(%lld,%lld,%lld) type=%s\n", dj, ggml_op_name(t->op), t->name, (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], ggml_type_name(t->type));
+                        }
+                        dumped++;
+                        di += 2500;
+                    }
+                }
+            }
+            auto prof_key = [](const ggml_tensor * n, int fused_skip) -> std::string {
+                std::string k = fused_skip ? (std::string("FUSED_") + ggml_op_name(n->op) + "_" + std::to_string(fused_skip + 1)) : std::string(ggml_op_name(n->op));
+                if (n->src[0]) {
+                    k += "_";
+                    k += ggml_type_name(n->src[0]->type);
+                    if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
+                        k += "_" + std::to_string(n->src[0]->ne[0]) + "x" + std::to_string(n->src[0]->ne[1]);
+                    }
+                }
+                return k;
+            };
+
             cuda_ctx->invalidate_q8_1_all();
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -3448,9 +3487,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                if (do_prof) { cudaEventRecord(pev0, cuda_ctx->stream()); }
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    if (do_prof) {
+                        cudaEventRecord(pev1, cuda_ctx->stream());
+                        cudaEventSynchronize(pev1);
+                        float ms = 0.0f; cudaEventElapsedTime(&ms, pev0, pev1);
+                        auto & a = prof_map[prof_key(node, nodes_to_skip)];
+                        a.ms += ms; a.cnt += 1; a.v.push_back(ms);
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3488,11 +3535,39 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                if (do_prof) {
+                    cudaEventRecord(pev1, cuda_ctx->stream());
+                    cudaEventSynchronize(pev1);
+                    float ms = 0.0f; cudaEventElapsedTime(&ms, pev0, pev1);
+                    auto & a = prof_map[prof_key(node, 0)];
+                    a.ms += ms; a.cnt += 1; a.v.push_back(ms);
+                }
                 cuda_ctx->invalidate_q8_1_on_write(node);
+                for (int k = 0; k < ggml_backend_cuda_context::Q8_1_CACHE_SLOTS; ++k) {
+                    cuda_ctx->q8_1_cache[cuda_ctx->curr_stream_no][k].populated_in_op = false;
+                }
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
+            }
+            if (do_prof) {
+                std::vector<std::pair<std::string, prof_agg>> rows(prof_map.begin(), prof_map.end());
+                std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
+                double tot_ms = 0.0; int tot_cnt = 0;
+                for (const auto & r : rows) { tot_ms += r.second.ms; tot_cnt += r.second.cnt; }
+                fprintf(stderr, "\n=== GGML_CUDA_PROFILE_OPS (n_nodes=%d, launches=%d, total=%.3f ms) ===\n", cgraph->n_nodes, tot_cnt, tot_ms);
+                for (size_t ri = 0; ri < std::min<size_t>(rows.size(), 25); ++ri) {
+                    auto & vv = rows[ri].second.v;
+                    std::sort(vv.begin(), vv.end());
+                    const float med = vv.empty() ? 0.0f : vv[vv.size() / 2];
+                    const float mx  = vv.empty() ? 0.0f : vv.back();
+                    fprintf(stderr, "  sum=%6.3f ms med*n=%6.3f ms (med=%5.1f us max=%6.1f us) x%4d  %s\n",
+                            rows[ri].second.ms, med * rows[ri].second.cnt, med * 1000.0f, mx * 1000.0f, rows[ri].second.cnt, rows[ri].first.c_str());
+                }
+                fflush(stderr);
+                cudaEventDestroy(pev0);
+                cudaEventDestroy(pev1);
             }
         }
 
@@ -4886,26 +4961,40 @@ static bool ggml_backend_cuda_set_tensor_requant_async(
         launch_rq(d_src.get(), stream);
         return true;
     }
-    // Worker thread path (backend == nullptr): thread_local scratch on cudaStreamPerThread
+    // Worker thread path (backend == nullptr): thread_local scratch + low-priority non-blocking stream
     ggml_backend_cuda_buffer_context * bctx = (ggml_backend_cuda_buffer_context *) dst_tensor->buffer->context;
     ggml_cuda_set_device(bctx->device);
     struct tl_scratch {
-        uint8_t * ptr = nullptr;
-        size_t    cap = 0;
-        int       dev = -1;
-        ~tl_scratch() { if (ptr) { cudaFree(ptr); } }
+        uint8_t *    ptr    = nullptr;
+        size_t       cap    = 0;
+        int          dev    = -1;
+        cudaStream_t stream = nullptr;
+        ~tl_scratch() {
+            if (dev >= 0) { cudaSetDevice(dev); }
+            if (stream)   { cudaStreamDestroy(stream); }
+            if (ptr)      { cudaFree(ptr); }
+        }
     };
     thread_local tl_scratch sc;
-    if (sc.dev != bctx->device || sc.cap < src_bytes) {
+    if (sc.dev != bctx->device) {
+        if (sc.dev >= 0) { ggml_cuda_set_device(sc.dev); }
+        if (sc.stream) { cudaStreamDestroy(sc.stream); sc.stream = nullptr; }
+        if (sc.ptr)    { cudaFree(sc.ptr); sc.ptr = nullptr; sc.cap = 0; }
+        ggml_cuda_set_device(bctx->device);
+        int low_prio = 0, high_prio = 0;
+        cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio);
+        CUDA_CHECK(cudaStreamCreateWithPriority(&sc.stream, cudaStreamNonBlocking, low_prio));
+        sc.dev = bctx->device;
+    }
+    if (sc.cap < src_bytes) {
         if (sc.ptr) { cudaFree(sc.ptr); sc.ptr = nullptr; sc.cap = 0; }
         const size_t alloc_sz = std::max<size_t>(src_bytes, 4ULL << 20);
         CUDA_CHECK(cudaMalloc(&sc.ptr, alloc_sz));
         sc.cap = alloc_sz;
-        sc.dev = bctx->device;
     }
-    CUDA_CHECK(cudaMemcpyAsync(sc.ptr, src_host, src_bytes, cudaMemcpyHostToDevice, cudaStreamPerThread));
-    launch_rq(sc.ptr, cudaStreamPerThread);
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    CUDA_CHECK(cudaMemcpyAsync(sc.ptr, src_host, src_bytes, cudaMemcpyHostToDevice, sc.stream));
+    launch_rq(sc.ptr, sc.stream);
+    CUDA_CHECK(cudaStreamSynchronize(sc.stream));
     return true;
 }
 

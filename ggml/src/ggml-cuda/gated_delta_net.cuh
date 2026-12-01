@@ -17,6 +17,12 @@ struct ggml_cuda_gated_delta_net_fused_cache {
     const ggml_tensor * k_override        = nullptr;
     float               l2_eps            = 0.0f;
     bool                repeat_interleave = false;
+
+    // optional fused raw a/b -> beta = sigmoid(b), g = softplus(a + dt) * alog
+    const ggml_tensor * raw_a_override    = nullptr;
+    const ggml_tensor * raw_b_override    = nullptr;
+    const ggml_tensor * ssm_dt_src        = nullptr;
+    const ggml_tensor * ssm_a_src         = nullptr;
 };
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

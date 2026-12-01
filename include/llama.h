@@ -1187,6 +1187,9 @@ extern "C" {
     // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
     LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
 
+    // Toggle pure-GPU self-speculative draft mode on the target context (100% model-agnostic)
+    LLAMA_API void llama_set_draft_mode(struct llama_context * ctx, bool value);
+
     // Select which appended NextN block the DECODER_MTP graph runs (offset past
     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
     // chain multiple trained NextN heads. Default 0 (first head).
@@ -1240,6 +1243,10 @@ extern "C" {
     // When accepting multiple outputs, accept a contiguous prefix in output order.
     // Returns LLAMA_TOKEN_NULL if no token was sampled.
     LLAMA_API llama_token llama_get_sampled_token_ith(struct llama_context * ctx, int32_t i);
+
+    // Get pre-sampling softmax probability for the backend-sampled token (and top-1 token + prob).
+    // Returns < 0.0f if unavailable.
+    LLAMA_API float llama_get_sampled_pre_prob_ith(struct llama_context * ctx, int32_t i, llama_token * top1_id, float * top1_prob);
 
     // Get the backend sampled probabilities for the ith token
     // The index matches llama_get_sampled_token_ith().

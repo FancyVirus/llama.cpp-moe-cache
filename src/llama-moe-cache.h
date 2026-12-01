@@ -64,11 +64,16 @@ public:
     ggml_tensor * route_bias(int32_t il) const;
     // Zero-Sync Pure-VRAM Super-Graph: true if layer il runs zero-sync on GPU for n_tokens <= supergraph_max_tok()
     bool is_supergraph(int32_t il) const;
+    bool is_full_resident(int32_t il) const;
     int64_t supergraph_max_tok() const;
+    // Self-speculative pure-GPU draft mode (all MoE layers run GPU-only Super-Graph during draft)
+    void set_draft_mode(bool value);
+    bool is_draft_mode() const;
     // Periodic decode working-set refresh: returns true if Super-Graph topology flipped (caller must rebuild graph)
     bool begin_decode_step(int64_t n_tokens, int64_t n_outputs);
     // Zero-graph-flip shadow-logit async refresh: GPU destination for unbiased router logits + post-step async D2H
     ggml_tensor * sg_logits_dst(int32_t il) const;
+    bool sg_decode_refresh_enabled() const;
     void end_decode_step(int64_t n_tokens);
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]

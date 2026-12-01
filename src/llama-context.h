@@ -98,6 +98,7 @@ struct llama_context {
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
+    float         get_sampled_pre_prob_ith(int32_t idx, llama_token * top1_id, float * top1_prob);
 
     float * get_sampled_logits_ith(int32_t idx);
     size_t  get_sampled_logits_count(int32_t idx);
@@ -122,6 +123,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    void set_draft_mode(bool value);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 
@@ -370,6 +372,9 @@ private:
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
+        buffer_view<float>       pre_prob   = {nullptr, 0};
+        buffer_view<llama_token> top1_id    = {nullptr, 0};
+        buffer_view<float>       top1_prob  = {nullptr, 0};
         buffer_view<float>       probs      = {nullptr, 0};
         buffer_view<llama_token> candidates = {nullptr, 0};
 
@@ -404,12 +409,14 @@ private:
 
     ggml_backend_sched_ptr sched;
 
-    // Lazy per-bucket schedulers for small decode/verify batches (n_tokens = 1..5) so 1 <-> 2..5
-    // speculative transitions never trigger sched_reset / build_graph / alloc_graph / CUDA graph recapture.
-    static constexpr size_t N_SCHED_SMALL = 6;
+    // Lazy per-bucket schedulers for small decode/verify batches (n_tokens = 1..9) + 2 draft_mode buckets (10, 11)
+    // so 1 <-> verify <-> self-draft transitions never trigger sched_reset / build_graph / CUDA graph recapture.
+    static constexpr size_t N_SCHED_SMALL = 12;
     std::array<ggml_backend_sched_ptr, N_SCHED_SMALL> sched_small;
     std::array<bool, N_SCHED_SMALL> sched_small_active = {};
     ggml_backend_sched_t sched_cur = nullptr;
+    bool draft_mode = false;
+    int32_t draft_step = 0;
 
     sched_params sched_params_cur;
 
@@ -458,8 +465,8 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give n_outputs==0 and small n_tokens=1..8 distinct CUDA graph cache keys (prevents speculative thrashing).
-    std::array<llm_graph_result_ptr, 10> gf_res_prev;
+    // Separate arenas give n_outputs==0, small n_tokens=1..9, and self-draft buckets 10..11 distinct CUDA graph cache keys.
+    std::array<llm_graph_result_ptr, 12> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;

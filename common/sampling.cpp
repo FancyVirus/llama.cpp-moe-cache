@@ -636,7 +636,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
 
-            if (gsmpl->params.n_probs > 0) {
+            if (gsmpl->params.n_probs > 0 &&
+                (llama_get_sampled_probs_ith(ctx, idx) != nullptr || llama_get_sampled_logits_ith(ctx, idx) != nullptr)) {
                 gsmpl->set_logits(ctx, idx);
                 for (size_t i = 0; i < cur_p.size; ++i) {
                     if (cur_p.data[i].id == id) {

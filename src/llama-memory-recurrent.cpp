@@ -325,6 +325,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 
             cell_dst.seq_id.erase(seq_id_dst);
             tail_dst.tail = -1;
+            if (n_rs_seq != 0) {
+                set_rs_idx(seq_id_dst, 0);
+            }
             if (cell_dst.seq_id.empty()) {
                 cell_dst.pos = -1;
                 cell_dst.src = -1;
@@ -336,6 +339,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 
             cell_src.seq_id.insert(seq_id_dst);
             tail_dst.tail = tail_src.tail;
+            if (n_rs_seq != 0 && (size_t) seq_id_src < rs_idx.size()) {
+                set_rs_idx(seq_id_dst, rs_idx[seq_id_src]);
+            }
         }
     }
 }

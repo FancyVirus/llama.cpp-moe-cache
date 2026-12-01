@@ -1052,6 +1052,9 @@ public:
     std::vector<ggml_tensor *> t_layer_inp;
 
     std::vector<ggml_tensor *> t_sampled;
+    std::vector<ggml_tensor *> t_sampled_pre_prob;
+    std::vector<ggml_tensor *> t_sampled_top1_id;
+    std::vector<ggml_tensor *> t_sampled_top1_prob;
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;

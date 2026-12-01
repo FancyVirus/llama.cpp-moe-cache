@@ -1345,6 +1345,32 @@ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
     }
 }
 
+float llama_context::get_sampled_pre_prob_ith(int32_t idx, llama_token * top1_id, float * top1_prob) {
+    output_reorder();
+
+    if (!sampling.pre_prob.has_data()) {
+        return -1.0f;
+    }
+
+    try {
+        const int64_t row = output_resolve_row(idx);
+        GGML_ASSERT(row < (int64_t) sampling.pre_prob.size);
+        if (top1_id != nullptr && sampling.top1_id.has_data()) {
+            llama_token t1 = sampling.top1_id.data[row];
+            auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(model.vocab);
+            if (n_head < tail_start && t1 >= n_head) { t1 += (llama_token) (tail_start - n_head); }
+            *top1_id = t1;
+        }
+        if (top1_prob != nullptr && sampling.top1_prob.has_data()) {
+            *top1_prob = sampling.top1_prob.data[row];
+        }
+        return sampling.pre_prob.data[row];
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid backend sampled pre_prob id %d, reason: %s\n", __func__, idx, err.what());
+        return -1.0f;
+    }
+}
+
 float * llama_context::get_sampled_probs_ith(int32_t idx) {
     output_reorder();
 
@@ -1509,6 +1535,14 @@ void llama_context::set_embeddings(bool value) {
     }
 
     cparams.embeddings = value;
+}
+
+void llama_context::set_draft_mode(bool value) {
+    draft_mode = value;
+    draft_step = 0;
+    if (moe_cache) {
+        moe_cache->set_draft_mode(value);
+    }
 }
 
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
@@ -1924,17 +1958,32 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev(ubatch.n_tokens);
+    uint32_t small_idx = ubatch.n_tokens <= 8 ? ubatch.n_tokens : 0u;
+    if (ubatch.n_tokens == 1 && n_outputs == 1 && !cparams.training && !model.no_alloc()) {
+        const uint32_t b0 = draft_mode ? 10u : 1u;
+        const uint32_t b1 = draft_mode ? 11u : 9u;
+        const auto probe = graph_params(gf_res_prev[b0].get(), ubatch, mctx, gtype, sched_small[b0].get());
+        if (sched_small_active[b0] && gf_res_prev[b0]->can_reuse(probe)) {
+            small_idx = b0;
+        } else if (sched_small_active[b1] && gf_res_prev[b1]->can_reuse(probe)) {
+            small_idx = b1;
+        } else {
+            small_idx = sched_small_active[b0] ? b1 : b0;
+        }
+    }
+
+    auto * res = get_gf_res_prev(small_idx);
     auto * gf  = res->get_gf();
 
     const bool use_small = (n_outputs > 0 &&
                             n_outputs == ubatch.n_tokens &&
-                            ubatch.n_tokens < N_SCHED_SMALL &&
+                            small_idx > 0 &&
+                            small_idx < N_SCHED_SMALL &&
                             !cparams.training &&
                             !model.no_alloc());
     ggml_backend_sched_t active_sched = sched.get();
     if (use_small) {
-        auto & ss = sched_small[ubatch.n_tokens];
+        auto & ss = sched_small[small_idx];
         if (!ss) {
             ss.reset(ggml_backend_sched_new(
                     backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
@@ -1955,14 +2004,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = nullptr;
     }
 
-    const bool is_active = use_small ? sched_small_active[ubatch.n_tokens] : (gf_res_prev_active == res);
+    const bool is_active = use_small ? sched_small_active[small_idx] : (gf_res_prev_active == res);
     if (!graph_reuse_disable && !sg_topo_changed && is_active && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
     } else {
         if (use_small) {
-            sched_small_active[ubatch.n_tokens] = false;
+            sched_small_active[small_idx] = false;
         } else {
             gf_res_prev_active = nullptr;
         }
@@ -1990,7 +2039,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         if (use_small) {
-            sched_small_active[ubatch.n_tokens] = true;
+            sched_small_active[small_idx] = true;
         } else {
             gf_res_prev_active = res;
         }
@@ -2566,8 +2615,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 if (n_short == n_vocab) {
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                 } else {
-                    auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(vocab);
+                    auto [n_head_cfg, tail_start, n_tail] = llama_ctx_lm_head_shortlist(vocab);
+                    const int64_t n_head = (n_short - n_tail > 0 && n_short - n_tail <= tail_start) ? (n_short - n_tail) : n_head_cfg;
                     for (int64_t o = 0; o < n_outputs; ++o) {
+                        if (n_head < n_head_cfg) {
+                            std::fill(logits_out + o*n_vocab + n_head, logits_out + o*n_vocab + n_head_cfg, -INFINITY);
+                        }
                         ggml_backend_tensor_get_async(backend_res, t_logits, logits_out + o*n_vocab,
                             (size_t) (o*n_short)*sizeof(float), (size_t) n_head*sizeof(float));
                         if (n_tail > 0) {
@@ -2691,7 +2744,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             ggml_backend_sched_t s_out = sched_cur ? sched_cur : sched.get();
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, s_out);
+            copy_tensor_async_rows(res->t_sampled,           sampling.sampled,   1,      n_outputs_prev, s_out);
+            copy_tensor_async_rows(res->t_sampled_pre_prob,  sampling.pre_prob,  1,      n_outputs_prev, s_out);
+            copy_tensor_async_rows(res->t_sampled_top1_id,   sampling.top1_id,   1,      n_outputs_prev, s_out);
+            copy_tensor_async_rows(res->t_sampled_top1_prob, sampling.top1_prob, 1,      n_outputs_prev, s_out);
             static const bool copy_sampled_logits = [] {
                 const char * v = getenv("LLAMA_BACKEND_SAMPLING_COPY_LOGITS");
                 return v && atoi(v) != 0;
@@ -2839,8 +2895,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     // Allocate backend sampling output buffers if there are backend samplers configured.
     const bool has_sampling = !sampling.samplers.empty();
     if (has_sampling) {
-        backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
-        backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
+        backend_float_count = (2 * n_vocab + 2) * n_outputs_max; // logits + probs + pre_prob + top1_prob
+        backend_token_count = (2 + n_vocab) * n_outputs_max;     // sampled + top1_id + candidates
     }
 
     if (output_ids.empty()) {
@@ -2927,6 +2983,15 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
         offset += sampling.sampled.size * sizeof(llama_token);
 
+        sampling.pre_prob = {(float *) (base + offset), (size_t)n_outputs_max};
+        offset += sampling.pre_prob.size * sizeof(float);
+
+        sampling.top1_id = {(llama_token *) (base + offset), (size_t)n_outputs_max};
+        offset += sampling.top1_id.size * sizeof(llama_token);
+
+        sampling.top1_prob = {(float *) (base + offset), (size_t)n_outputs_max};
+        offset += sampling.top1_prob.size * sizeof(float);
+
         sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
         offset += sampling.candidates.size * sizeof(llama_token);
 
@@ -2941,11 +3006,17 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         std::fill(sampling.probs_count.begin(),      sampling.probs_count.end(),      0);
         std::fill(sampling.candidates_count.begin(), sampling.candidates_count.end(), 0);
 
-        std::fill_n(sampling.sampled.data, sampling.sampled.size, LLAMA_TOKEN_NULL);
+        std::fill_n(sampling.sampled.data,   sampling.sampled.size,   LLAMA_TOKEN_NULL);
+        std::fill_n(sampling.pre_prob.data,  sampling.pre_prob.size,  -1.0f);
+        std::fill_n(sampling.top1_id.data,   sampling.top1_id.size,   LLAMA_TOKEN_NULL);
+        std::fill_n(sampling.top1_prob.data, sampling.top1_prob.size, 0.0f);
     } else {
         sampling.logits     = {nullptr, 0};
         sampling.probs      = {nullptr, 0};
         sampling.sampled    = {nullptr, 0};
+        sampling.pre_prob   = {nullptr, 0};
+        sampling.top1_id    = {nullptr, 0};
+        sampling.top1_prob  = {nullptr, 0};
         sampling.candidates = {nullptr, 0};
 
         sampling.logits_count.clear();
@@ -3048,6 +3119,9 @@ void llama_context::output_reorder() {
             }
 
             std::swap(sampling.sampled.data[i0],     sampling.sampled.data[i1]);
+            std::swap(sampling.pre_prob.data[i0],    sampling.pre_prob.data[i1]);
+            std::swap(sampling.top1_id.data[i0],     sampling.top1_id.data[i1]);
+            std::swap(sampling.top1_prob.data[i0],   sampling.top1_prob.data[i1]);
             std::swap(sampling.logits_count[i0],     sampling.logits_count[i1]);
             std::swap(sampling.probs_count[i0],      sampling.probs_count[i1]);
             std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
@@ -3098,7 +3172,7 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
-        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+        res += (llama_sampler_backend_n_nodes(sampler) + 6u) * cparams.n_outputs_max_per_seq;
     }
 
     if (cparams.training) {
@@ -4910,6 +4984,10 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
 }
 
+void llama_set_draft_mode(llama_context * ctx, bool value) {
+    ctx->set_draft_mode(value);
+}
+
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev(value);
 }
@@ -4976,6 +5054,12 @@ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_sampled_token_ith(i);
+}
+
+float llama_get_sampled_pre_prob_ith(llama_context * ctx, int32_t i, llama_token * top1_id, float * top1_prob) {
+    ctx->synchronize();
+
+    return ctx->get_sampled_pre_prob_ith(i, top1_id, top1_prob);
 }
 
 float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {

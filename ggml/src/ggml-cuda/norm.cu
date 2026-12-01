@@ -1212,24 +1212,31 @@ static __global__ void rms_norm_gated_f32(
         float4 * d4       = (float4 *) dr;
         const bool single_pass = (ncols4 <= block_size);
         float4 xv_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 wv_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 gv_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int i = tid; i < ncols4; i += block_size) {
             const float4 xv = x4[i];
             if (single_pass) {
                 xv_reg = xv;
+                wv_reg = w4[i];
+                gv_reg = g4[i];
             }
             tmp += xv.x*xv.x + xv.y*xv.y + xv.z*xv.z + xv.w*xv.w;
         }
         tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
         const float scale = rsqrtf(tmp / ncols + eps);
         block_q8_1 * q8_row = q8_1_dst ? (q8_1_dst + (int64_t) row * (ncols / QK8_1)) : nullptr;
+        auto fast_silu = [](float g) -> float {
+            return (g > -87.0f) ? __fdividef(g, 1.0f + __expf(-g)) : (__isnanf(g) ? g : 0.0f);
+        };
         for (int i = tid; i < ncols4; i += block_size) {
             const float4 xv = single_pass ? xv_reg : x4[i];
-            const float4 wv = w4[i];
-            const float4 gv = g4[i];
-            const float sx = gv.x / (1.0f + expf(-gv.x));
-            const float sy = gv.y / (1.0f + expf(-gv.y));
-            const float sz = gv.z / (1.0f + expf(-gv.z));
-            const float sw = gv.w / (1.0f + expf(-gv.w));
+            const float4 wv = single_pass ? wv_reg : w4[i];
+            const float4 gv = single_pass ? gv_reg : g4[i];
+            const float sx = fast_silu(gv.x);
+            const float sy = fast_silu(gv.y);
+            const float sz = fast_silu(gv.z);
+            const float sw = fast_silu(gv.w);
             const float4 ov = make_float4(scale * xv.x * wv.x * sx,
                                           scale * xv.y * wv.y * sy,
                                           scale * xv.z * wv.z * sz,
@@ -1448,6 +1455,329 @@ void ggml_cuda_op_scalar_mm_sigmoid_mul_add_fused(ggml_backend_cuda_context & ct
         case GGML_TYPE_F16:  dispatch(half{});        break;
         case GGML_TYPE_BF16: dispatch(nv_bfloat16{}); break;
         default: GGML_ABORT("unsupported weight type");
+    }
+}
+
+template <typename T_w, int block_size, bool has_moe_reduce>
+static __global__ void scalar_mm_sigmoid_add_rms_norm_mul_f32(
+        const T_w * __restrict__   w_gate,
+        const float * __restrict__ x_in,
+        const float * __restrict__ x,
+        const float * __restrict__ add,
+        const float * __restrict__ res_in,
+        const float * __restrict__ norm_w,
+        float * __restrict__       res_dst,
+        float * __restrict__       norm_dst,
+        block_q8_1 * __restrict__  q8_1_dst,
+        const float * __restrict__ moe_experts,
+        const float * __restrict__ moe_scale,
+        const float * __restrict__ moe_weights,
+        const int                  n_expert_used,
+        const int                  K,
+        const int                  ncols,
+        const float                eps,
+        int32_t *                  skip_flag,
+        const int                  skip_mode,
+        const float                skip_tau) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (skip_flag != nullptr && skip_mode == 1 && row == 0 && tid == 0) {
+        *skip_flag = 0;
+    }
+    __shared__ float s_sum[block_size / WARP_SIZE];
+    __shared__ float s_sum2[block_size / WARP_SIZE];
+    __shared__ float s_gate;
+    __shared__ float s_sc[32];
+    __shared__ uint64_t s_er[32];
+    __shared__ int s_n_act;
+
+    const float * xin_row = x_in + (size_t) row * K;
+    float dot = 0.0f;
+    if constexpr (std::is_same_v<T_w, float>) {
+        if ((((uintptr_t) w_gate | (uintptr_t) xin_row) & 15) == 0) {
+            const int K4 = K >> 2;
+            const float4 * w4  = (const float4 *) w_gate;
+            const float4 * xi4 = (const float4 *) xin_row;
+            for (int j = tid; j < K4; j += block_size) {
+                const float4 wv = w4[j];
+                const float4 xv = xi4[j];
+                dot = fmaf(wv.x, xv.x, dot);
+                dot = fmaf(wv.y, xv.y, dot);
+                dot = fmaf(wv.z, xv.z, dot);
+                dot = fmaf(wv.w, xv.w, dot);
+            }
+            for (int j = (K4 << 2) + tid; j < K; j += block_size) {
+                dot = fmaf(w_gate[j], xin_row[j], dot);
+            }
+        } else {
+            for (int j = tid; j < K; j += block_size) {
+                dot = fmaf(w_gate[j], xin_row[j], dot);
+            }
+        }
+    } else if constexpr (std::is_same_v<T_w, nv_bfloat16>) {
+        if ((((uintptr_t) w_gate | (uintptr_t) xin_row) & 15) == 0) {
+            const int K4 = K >> 2;
+            const nv_bfloat162 * w2 = (const nv_bfloat162 *) w_gate;
+            const float4 * xi4 = (const float4 *) xin_row;
+            for (int j = tid; j < K4; j += block_size) {
+                const float2 w0 = __bfloat1622float2(w2[2 * j + 0]);
+                const float2 w1 = __bfloat1622float2(w2[2 * j + 1]);
+                const float4 xv = xi4[j];
+                dot = fmaf(w0.x, xv.x, dot);
+                dot = fmaf(w0.y, xv.y, dot);
+                dot = fmaf(w1.x, xv.z, dot);
+                dot = fmaf(w1.y, xv.w, dot);
+            }
+            for (int j = (K4 << 2) + tid; j < K; j += block_size) {
+                dot = fmaf(__bfloat162float(w_gate[j]), xin_row[j], dot);
+            }
+        } else {
+            for (int j = tid; j < K; j += block_size) {
+                dot = fmaf(__bfloat162float(w_gate[j]), xin_row[j], dot);
+            }
+        }
+    } else {
+        for (int j = tid; j < K; j += block_size) {
+            dot += ggml_cuda_cast<float>(w_gate[j]) * xin_row[j];
+        }
+    }
+    dot = block_reduce<block_reduce_method::SUM, block_size>(dot, s_sum);
+    if (tid == 0) {
+        s_gate = 1.0f / (1.0f + expf(-dot));
+        if constexpr (has_moe_reduce) {
+            const uint64_t first_erow = (uint64_t) row * n_expert_used;
+            int n_act = 0;
+            const int lim = n_expert_used < 32 ? n_expert_used : 32;
+            for (int e = 0; e < lim; ++e) {
+                const uint64_t er = first_erow + e;
+                const float w = moe_weights[er];
+                if (w != 0.0f) {
+                    s_er[n_act] = er;
+                    s_sc[n_act] = moe_scale != nullptr ? (moe_scale[er] * w) : w;
+                    n_act++;
+                }
+            }
+            s_n_act = n_act;
+        }
+    }
+    __syncthreads();
+    const float g = s_gate;
+    const int n_act = has_moe_reduce ? s_n_act : 0;
+
+    const size_t off   = (size_t) row * ncols;
+    const int ncols4   = ncols >> 2;
+    const float4 * x4  = (const float4 *) (x + off);
+    const float4 * a4  = has_moe_reduce ? nullptr : (const float4 *) (add + off);
+    const float4 * ri4 = (const float4 *) (res_in + off);
+    float4 * rd4       = (float4 *) (res_dst + off);
+    const bool single_pass = (ncols4 <= block_size);
+    float4 s_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float sq = 0.0f;
+    float sq_ffn = 0.0f;
+    float sq_res = 0.0f;
+    for (int i = tid; i < ncols4; i += block_size) {
+        const float4 xv = x4[i];
+        float4 av;
+        if constexpr (has_moe_reduce) {
+            av = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int a = 0; a < n_act; ++a) {
+                const float sc = s_sc[a];
+                const float4 ev = ((const float4 *) moe_experts)[s_er[a] * ncols4 + i];
+                av.x = fmaf(ev.x, sc, av.x);
+                av.y = fmaf(ev.y, sc, av.y);
+                av.z = fmaf(ev.z, sc, av.z);
+                av.w = fmaf(ev.w, sc, av.w);
+            }
+            if (n_expert_used > 32) {
+                const uint64_t first_erow = (uint64_t) row * n_expert_used;
+                for (int e = 32; e < n_expert_used; ++e) {
+                    const uint64_t er = first_erow + e;
+                    const float w = moe_weights[er];
+                    if (w == 0.0f) { continue; }
+                    const float sc = moe_scale != nullptr ? (moe_scale[er] * w) : w;
+                    const float4 ev = ((const float4 *) moe_experts)[er * ncols4 + i];
+                    av.x = fmaf(ev.x, sc, av.x);
+                    av.y = fmaf(ev.y, sc, av.y);
+                    av.z = fmaf(ev.z, sc, av.z);
+                    av.w = fmaf(ev.w, sc, av.w);
+                }
+            }
+        } else {
+            av = a4[i];
+        }
+        const float4 rv = ri4[i];
+        const float fx = xv.x * g + av.x;
+        const float fy = xv.y * g + av.y;
+        const float fz = xv.z * g + av.z;
+        const float fw = xv.w * g + av.w;
+        if (skip_mode == 2) {
+            sq_ffn += fx*fx + fy*fy + fz*fz + fw*fw;
+            sq_res += rv.x*rv.x + rv.y*rv.y + rv.z*rv.z + rv.w*rv.w;
+        }
+        const float4 s  = make_float4(fx + rv.x, fy + rv.y, fz + rv.z, fw + rv.w);
+        rd4[i] = s;
+        if (single_pass) {
+            s_reg = s;
+        }
+        sq += s.x*s.x + s.y*s.y + s.z*s.z + s.w*s.w;
+    }
+    if (skip_flag != nullptr && skip_mode == 2 && row == 0) {
+        sq_ffn = block_reduce<block_reduce_method::SUM, block_size>(sq_ffn, s_sum);
+        sq_res = block_reduce<block_reduce_method::SUM, block_size>(sq_res, s_sum2);
+        if (tid == 0) {
+            *skip_flag = (sq_res > 0.0f && sq_ffn < skip_tau * sq_res) ? 1 : 0;
+        }
+        __syncthreads();
+    }
+    sq = block_reduce<block_reduce_method::SUM, block_size>(sq, s_sum);
+    const float scale = rsqrtf(sq / ncols + eps);
+    const float4 * nw4 = (const float4 *) norm_w;
+    float4 * nd4 = (float4 *) (norm_dst + off);
+    block_q8_1 * q8_row = q8_1_dst ? (q8_1_dst + (int64_t) row * (ncols / QK8_1)) : nullptr;
+    for (int i = tid; i < ncols4; i += block_size) {
+        const float4 s  = single_pass ? s_reg : rd4[i];
+        const float4 wv = nw4[i];
+        const float4 nv = make_float4(scale * s.x * wv.x, scale * s.y * wv.y,
+                                      scale * s.z * wv.z, scale * s.w * wv.w);
+        nd4[i] = nv;
+        if (q8_row != nullptr) {
+            store_q8_1_float4(q8_row, i, nv);
+        }
+    }
+}
+
+int32_t * ggml_cuda_get_ffn_skip_flag(ggml_backend_cuda_context & ctx) {
+    static int32_t * s_flags[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+    const int dev = ctx.device;
+    const int st  = ctx.curr_stream_no;
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || st < 0 || st >= GGML_CUDA_MAX_STREAMS) {
+        return nullptr;
+    }
+    if (s_flags[dev][st] != nullptr) {
+        return s_flags[dev][st];
+    }
+    cudaStream_t stream = ctx.stream();
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    ggml_cuda_set_device(dev);
+    CUDA_CHECK(cudaMalloc(&s_flags[dev][st], sizeof(int32_t)));
+    CUDA_CHECK(cudaMemsetAsync(s_flags[dev][st], 0, sizeof(int32_t), stream));
+    return s_flags[dev][st];
+}
+
+bool ggml_cuda_ffn_skip_layer_in_range(const char * name, int & out_mode, float & out_tau) {
+    out_mode = 0;
+    out_tau  = 0.0f;
+    static const float s_tau = [] { const char * v = getenv("LLAMA_FFN_SKIP_TAU"); return v && *v ? (float) atof(v) : 0.0f; }();
+    if (s_tau <= 0.0f || name == nullptr) { return false; }
+    static const int s_lo = [] { const char * v = getenv("LLAMA_FFN_SKIP_LAYERS"); return v && *v ? atoi(v) : 12; }();
+    static const int s_hi = [] {
+        const char * v = getenv("LLAMA_FFN_SKIP_LAYERS");
+        if (!v || !*v) { return 35; }
+        const char * c = strchr(v, ',');
+        return c ? atoi(c + 1) : 35;
+    }();
+    int il = -1;
+    if (strncmp(name, "blk.", 4) == 0) {
+        il = atoi(name + 4);
+    } else if (const char * dash = strrchr(name, '-')) {
+        il = atoi(dash + 1);
+    }
+    if (il < 0) { return false; }
+    out_tau = s_tau;
+    if (il == 0 || il == s_hi + 1) { out_mode = 1; return true; }
+    if (il == s_lo - 1)            { out_mode = 2; return true; }
+    if (il >= s_lo && il <= s_hi)  { out_mode = 3; return true; }
+    return false;
+}
+
+void ggml_cuda_op_scalar_mm_sigmoid_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
+                                                           const ggml_tensor *         w_gate,
+                                                           const ggml_tensor *         x_in,
+                                                           const ggml_tensor *         x_src,
+                                                           const ggml_tensor *         add_src,
+                                                           const ggml_tensor *         res_in,
+                                                           ggml_tensor *               res_dst,
+                                                           const ggml_tensor *         norm_node,
+                                                           const ggml_tensor *         norm_w,
+                                                           ggml_tensor *               norm_dst,
+                                                           const ggml_tensor *         moe_experts,
+                                                           const ggml_tensor *         moe_scale,
+                                                           const ggml_tensor *         moe_weights) {
+    float eps = 0.0f;
+    memcpy(&eps, norm_node->op_params, sizeof(float));
+
+    const int K     = (int) w_gate->ne[0];
+    const int ncols = (int) x_src->ne[0];
+    const int nrows = (int) x_src->ne[1];
+    const int n_exp = moe_experts != nullptr ? (int) moe_experts->ne[1] : 0;
+    cudaStream_t stream = ctx.stream();
+
+    int skip_mode = 0;
+    float skip_tau = 0.0f;
+    int32_t * skip_flag = nullptr;
+    if (nrows == 1 && ggml_cuda_ffn_skip_layer_in_range(w_gate->name, skip_mode, skip_tau) &&
+        (skip_mode == 1 || skip_mode == 2)) {
+        skip_flag = ggml_cuda_get_ffn_skip_flag(ctx);
+        if (skip_flag == nullptr) { skip_mode = 0; }
+    }
+
+    block_q8_1 * q8_1_d = nullptr;
+    int q8_slot = 0;
+    const int64_t total_ne = (int64_t) ncols * nrows;
+    if ((ncols % QK8_1 == 0) && (ncols % MATRIX_ROW_PADDING == 0) && nrows <= 8) {
+        const size_t q8_nbytes = (size_t) (total_ne / QK8_1) * sizeof(block_q8_1);
+        q8_slot = ctx.pick_q8_1_cache_slot(norm_dst->data);
+        q8_1_d  = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream, q8_slot);
+    }
+
+    constexpr int bs = 512;
+    auto dispatch = [&](auto tag) {
+        using T_w = decltype(tag);
+        if (moe_experts != nullptr) {
+            scalar_mm_sigmoid_add_rms_norm_mul_f32<T_w, bs, true><<<nrows, bs, 0, stream>>>(
+                (const T_w *) w_gate->data, (const float *) x_in->data,
+                (const float *) x_src->data, nullptr,
+                (const float *) res_in->data, (const float *) norm_w->data,
+                (float *) res_dst->data, (float *) norm_dst->data, q8_1_d,
+                (const float *) moe_experts->data,
+                moe_scale ? (const float *) moe_scale->data : nullptr,
+                (const float *) moe_weights->data, n_exp, K, ncols, eps, skip_flag, skip_mode, skip_tau);
+        } else {
+            scalar_mm_sigmoid_add_rms_norm_mul_f32<T_w, bs, false><<<nrows, bs, 0, stream>>>(
+                (const T_w *) w_gate->data, (const float *) x_in->data,
+                (const float *) x_src->data, (const float *) add_src->data,
+                (const float *) res_in->data, (const float *) norm_w->data,
+                (float *) res_dst->data, (float *) norm_dst->data, q8_1_d,
+                nullptr, nullptr, nullptr, 0, K, ncols, eps, skip_flag, skip_mode, skip_tau);
+        }
+    };
+    switch (w_gate->type) {
+        case GGML_TYPE_F32:  dispatch(float{});       break;
+        case GGML_TYPE_F16:  dispatch(half{});        break;
+        case GGML_TYPE_BF16: dispatch(nv_bfloat16{}); break;
+        default: GGML_ABORT("unsupported weight type");
+    }
+
+    if (q8_1_d != nullptr) {
+        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];
+        cache.src_data        = norm_dst->data;
+        cache.src_nbytes      = ggml_nbytes(norm_dst);
+        cache.src_type        = norm_dst->type;
+        cache.ne10            = norm_dst->ne[0];
+        cache.ne11            = norm_dst->ne[1];
+        cache.ne12            = norm_dst->ne[2];
+        cache.ne13            = norm_dst->ne[3];
+        cache.s11             = norm_dst->nb[1] / sizeof(float);
+        cache.s12             = norm_dst->nb[2] / sizeof(float);
+        cache.s13             = norm_dst->nb[3] / sizeof(float);
+        cache.ne10_padded     = ncols;
+        cache.flat_ne         = total_ne;
+        cache.valid           = true;
+        cache.populated_in_op = true;
+        ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
     }
 }
 

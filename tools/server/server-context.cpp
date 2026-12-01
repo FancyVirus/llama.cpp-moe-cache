@@ -1526,6 +1526,7 @@ private:
 
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            params_base.speculative.draft.ctx_tgt = ctx_tgt;
             try {
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
@@ -2050,7 +2051,8 @@ private:
 
         // initialize samplers (reuse existing slot.smpl when parameters match so ctx_tgt keeps its CUDA graphs)
         if (task.need_sampling()) {
-            const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
+            const bool need_pre_sample_logits = (task.params.sampling.n_probs > 1 && !task.params.post_sampling_probs) ||
+                                                (task.params.sampling.n_probs > 0 &&  task.params.post_sampling_probs);
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
 
@@ -2059,6 +2061,10 @@ private:
 
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+            // Grammar-constrained, reasoning-budget, or stochastic draft-rejection requests require CPU sampling
+            use_backend_sampling &= task.params.sampling.grammar.empty();
+            use_backend_sampling &= (task.params.sampling.reasoning_budget_tokens < 0 && !task.params.sampling.reasoning_control);
+            use_backend_sampling &= !(ctx_dft != nullptr && task.params.sampling.temp > 0.0f);
 
             auto sampling_params_reusable = [](const common_params_sampling & a, const common_params_sampling & b) {
                 return a.grammar.empty() && b.grammar.empty() &&
@@ -2105,12 +2111,16 @@ private:
                     return false;
                 }
                 slot.smpl_params      = task.params.sampling;
+                use_backend_sampling &= task.params.sampling.backend_sampling;
                 slot.smpl_use_backend = use_backend_sampling;
             }
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                if (!llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()))) {
+                    use_backend_sampling  = false;
+                    slot.smpl_use_backend = false;
+                }
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
@@ -2333,27 +2343,106 @@ private:
                 });
             }
         } else {
-            std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request);
-            const size_t max_probs = cur.size();
-            const size_t n_probs = std::min(max_probs, n_probs_request);
-
-            // set probability for sampled token
-            for (size_t i = 0; i < max_probs; i++) {
-                // set probability for sampled token
-                if (cur[i].id == result.tok) {
-                    result.prob = cur[i].p;
-                    break;
+            if (slot.smpl_use_backend && n_probs_request == 1 && llama_get_sampled_token_ith(ctx_tgt, idx) == result.tok) {
+                llama_token top1_id = LLAMA_TOKEN_NULL;
+                float top1_prob = 0.0f;
+                const float pre_p = llama_get_sampled_pre_prob_ith(ctx_tgt, idx, &top1_id, &top1_prob);
+                if (pre_p >= 0.0f) {
+                    result.prob = pre_p;
+                    if (top1_id != LLAMA_TOKEN_NULL) {
+                        result.probs.push_back({
+                            top1_id,
+                            common_token_to_piece(ctx_tgt, top1_id, special),
+                            top1_prob
+                        });
+                    }
+                    return;
                 }
             }
+            const float * sl = llama_get_sampled_logits_ith(ctx_tgt, idx);
+            const float * logits = sl != nullptr ? sl : llama_get_logits_ith(ctx_tgt, idx);
+            const llama_token * sampled_ids = sl != nullptr ? llama_get_sampled_candidates_ith(ctx_tgt, idx) : nullptr;
+            const int n_logits = llama_get_sampled_logits_count_ith(ctx_tgt, idx);
+            if (logits != nullptr && n_logits > 0 && n_probs_request <= 32) {
+                const size_t n_probs = std::min((size_t) n_logits, n_probs_request);
+                llama_token top_ids[32];
+                float       top_val[32];
+                size_t      top_cnt = 0;
+                float       max_l   = -std::numeric_limits<float>::infinity();
+                float       tok_l   = -std::numeric_limits<float>::infinity();
+                bool        tok_hit = false;
 
-            // set probability for top n_probs tokens
-            result.probs.reserve(n_probs);
-            for (size_t i = 0; i < n_probs; i++) {
-                result.probs.push_back({
-                    cur[i].id,
-                    common_token_to_piece(ctx_tgt, cur[i].id, special),
-                    cur[i].p
-                });
+                if (sampled_ids == nullptr && result.tok >= 0 && result.tok < n_logits) {
+                    tok_l   = logits[result.tok];
+                    tok_hit = std::isfinite(tok_l);
+                }
+                for (int i = 0; i < n_logits; ++i) {
+                    const float l = logits[i];
+                    if (!std::isfinite(l)) {
+                        continue;
+                    }
+                    if (l > max_l) {
+                        max_l = l;
+                    }
+                    if (sampled_ids != nullptr && !tok_hit && sampled_ids[i] == result.tok) {
+                        tok_l   = l;
+                        tok_hit = true;
+                    }
+                    if (n_probs > 0 && (top_cnt < n_probs || l > top_val[top_cnt - 1])) {
+                        const llama_token tid = sampled_ids ? sampled_ids[i] : (llama_token) i;
+                        size_t pos = (top_cnt < n_probs) ? top_cnt++ : (n_probs - 1);
+                        while (pos > 0 && l > top_val[pos - 1]) {
+                            top_val[pos] = top_val[pos - 1];
+                            top_ids[pos] = top_ids[pos - 1];
+                            --pos;
+                        }
+                        top_val[pos] = l;
+                        top_ids[pos] = tid;
+                    }
+                }
+                // expf(-25) = 1.39e-11, below FP32 noise on cum_sum >= 1.0; also skips masked shortlist (-1e30)
+                float cum_sum = 0.0f;
+                if (std::isfinite(max_l)) {
+                    for (int i = 0; i < n_logits; ++i) {
+                        const float d = logits[i] - max_l;
+                        if (d > -25.0f) {
+                            cum_sum += expf(d);
+                        }
+                    }
+                }
+                const float inv_sum = (cum_sum > 0.0f) ? (1.0f / cum_sum) : 0.0f;
+                result.prob = (tok_hit && std::isfinite(max_l)) ? (expf(tok_l - max_l) * inv_sum) : 0.0f;
+                result.probs.reserve(top_cnt);
+                for (size_t i = 0; i < top_cnt; ++i) {
+                    result.probs.push_back({
+                        top_ids[i],
+                        common_token_to_piece(ctx_tgt, top_ids[i], special),
+                        std::isfinite(max_l) ? (expf(top_val[i] - max_l) * inv_sum) : 0.0f
+                    });
+                }
+            } else {
+                std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request);
+                const size_t max_probs = cur.size();
+                const size_t n_probs = std::min(max_probs, n_probs_request);
+
+                // set probability for sampled token
+                for (size_t i = 0; i < max_probs; i++) {
+                    // set probability for sampled token
+                    if (cur[i].id == result.tok) {
+                        result.prob = cur[i].p;
+                        break;
+                    }
+                }
+
+                // set probability for top n_probs tokens
+                result.probs.reserve(n_probs);
+                for (size_t i = 0; i < n_probs; i++) {
+                    result.probs.push_back({
+                        cur[i].id,
+                        common_token_to_piece(ctx_tgt, cur[i].id, special),
+                        cur[i].p
+                    });
+                }
             }
         }
     }
@@ -4721,18 +4810,82 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
-        static uint32_t decode_yield_ctr = 0;
-        if (batch.view.size() > 8 || (++decode_yield_ctr & 15) == 0) {
-            queue_tasks.yield_to_queue([&]() {
+        static const float adapt_edge_pmin = [] {
+            const char * v = getenv("LLAMA_ADAPTIVE_EDGE_PMIN");
+            return (v && *v) ? (float) atof(v) : 0.0f;
+        }();
+        llama_seq_id adapt_sid = -1;
+        if (adapt_edge_pmin > 0.0f && off == 0 && batch.view.size() == 1 && has_output &&
+            llama_n_seq_max(ctx_tgt) > params_base.n_parallel) {
+            for (const auto & slot : slots) {
+                if (slot.is_processing() && slot.i_batch == 0 && slot.spec_draft.empty() && !slot.smpl_use_backend) {
+                    adapt_sid = slot.id;
+                    break;
+                }
+            }
+        }
+        if (adapt_sid >= 0) {
+            auto * mem = llama_get_memory(ctx_tgt);
+            const llama_seq_id sid = adapt_sid;
+            const llama_seq_id sbak = (llama_seq_id) (llama_n_seq_max(ctx_tgt) - 1);
+            llama_memory_seq_rm(mem, sbak, -1, -1);
+            llama_memory_seq_cp(mem, sid, sbak, -1, -1);
+            llama_set_draft_mode(ctx_tgt, true);
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (ret == 0) {
+                llama_synchronize(ctx_tgt);
+            }
+            llama_set_draft_mode(ctx_tgt, false);
+
+            bool easy_tok = false;
+            if (ret == 0) {
+                const float * logits = llama_get_logits_ith(ctx_tgt, 0);
+                const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
+                if (logits && nv > 1) {
+                    float b1 = logits[0], b2 = -1e30f;
+                    for (int32_t v = 1; v < nv; ++v) {
+                        const float x = logits[v];
+                        if (x > b1) { b2 = b1; b1 = x; }
+                        else if (x > b2) { b2 = x; }
+                    }
+                    const float p_approx = 1.0f / (1.0f + std::exp(b2 - b1));
+                    easy_tok = (p_approx >= adapt_edge_pmin);
+                }
+            }
+            static uint64_t adapt_easy_n = 0, adapt_hard_n = 0;
+            if (easy_tok) {
+                adapt_easy_n++;
+                llama_memory_seq_rm(mem, sbak, -1, -1);
+            } else {
+                adapt_hard_n++;
+                // Hard/uncertain token: restore exact pre-token KV+GDN state (0-byte CoW) and re-run exact EDGE=2,6
+                llama_memory_seq_rm(mem, sid, -1, -1);
+                llama_memory_seq_cp(mem, sbak, sid, -1, -1);
+                llama_memory_seq_rm(mem, sbak, -1, -1);
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (ret == 0) {
+                    llama_synchronize(ctx_tgt);
+                }
+            }
+            if (((adapt_easy_n + adapt_hard_n) % 200) == 0) {
+                SRV_INF("adaptive-edge: easy=%llu hard=%llu (%.1f%% easy)\n",
+                    (unsigned long long) adapt_easy_n, (unsigned long long) adapt_hard_n,
+                    100.0 * (double) adapt_easy_n / (double) (adapt_easy_n + adapt_hard_n));
+            }
+        } else {
+            static uint32_t decode_yield_ctr = 0;
+            if (batch.view.size() > 8 || (++decode_yield_ctr & 15) == 0) {
+                queue_tasks.yield_to_queue([&]() {
+                    ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                    if (ret == 0 && has_output) {
+                        llama_synchronize(ctx_tgt);
+                    }
+                });
+            } else {
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
                 if (ret == 0 && has_output) {
                     llama_synchronize(ctx_tgt);
                 }
-            });
-        } else {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
-                llama_synchronize(ctx_tgt);
             }
         }
 
