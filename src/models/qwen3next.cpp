@@ -298,12 +298,13 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn(
 
     Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
     cb(Qcur, "Qcur_normed", il);
+    Qcur = build_rope(Qcur, inp_pos, il);
+    ggml_build_forward_expand(gf, Qcur);
 
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(Kcur, "Kcur_normed", il);
-
-    Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
+    ggml_build_forward_expand(gf, Kcur);
 
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
