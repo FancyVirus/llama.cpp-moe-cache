@@ -440,9 +440,12 @@ struct common_params_speculative {
                 case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
                     n = std::max<uint32_t>(n, std::min<uint32_t>(16u, (uint32_t) ngram_map_k4v.size_m));
                     break;
-                case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
-                    n = std::max<uint32_t>(n, 8u);
+                case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE: {
+                    const char * v = getenv("LLAMA_SPEC_NGRAM_CACHE_NDRAFT");
+                    const uint32_t nd = (v && *v) ? (uint32_t) std::max(1, std::min(16, atoi(v))) : 8u;
+                    n = std::max<uint32_t>(n, nd);
                     break;
+                }
                 default:
                     break;
             }

@@ -3244,6 +3244,28 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
         }
 
+        // Keep inputs alive for ssm_conv_state and ssm_conv_state_replay fusions so gallocr never aliases out over xin.
+        if (cgraph->nodes[i]->op == GGML_OP_CONCAT && i + 4 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_VIEW && cgraph->nodes[i + 2]->op == GGML_OP_VIEW &&
+            cgraph->nodes[i + 3]->op == GGML_OP_CPY && cgraph->nodes[i + 4]->op == GGML_OP_SSM_CONV) {
+            const int end = (i + 5 < cgraph->n_nodes && cgraph->nodes[i + 5]->op == GGML_OP_UNARY &&
+                             ggml_get_unary_op(cgraph->nodes[i + 5]) == GGML_UNARY_OP_SILU) ? (i + 5) : (i + 4);
+            add_alloc_deps(i, end);
+            i = end;
+            continue;
+        }
+        if (cgraph->nodes[i]->op == GGML_OP_GET_ROWS && i + 8 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_CONCAT && cgraph->nodes[i + 2]->op == GGML_OP_VIEW &&
+            cgraph->nodes[i + 3]->op == GGML_OP_RESHAPE && cgraph->nodes[i + 4]->op == GGML_OP_VIEW &&
+            cgraph->nodes[i + 5]->op == GGML_OP_CPY && cgraph->nodes[i + 6]->op == GGML_OP_TRANSPOSE &&
+            cgraph->nodes[i + 7]->op == GGML_OP_CONT && cgraph->nodes[i + 8]->op == GGML_OP_SSM_CONV) {
+            const int end = (i + 9 < cgraph->n_nodes && cgraph->nodes[i + 9]->op == GGML_OP_UNARY &&
+                             ggml_get_unary_op(cgraph->nodes[i + 9]) == GGML_UNARY_OP_SILU) ? (i + 9) : (i + 8);
+            add_alloc_deps(i, end);
+            i = end;
+            continue;
+        }
+
         // Keep inputs alive for UNARY(SILU/SIGMOID/SOFTPLUS) + MUL fusion (including strided attn gate).
         if (cgraph->nodes[i]->op == GGML_OP_UNARY && i + 1 < cgraph->n_nodes &&
             cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
