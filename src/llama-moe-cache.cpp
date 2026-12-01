@@ -376,9 +376,12 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
 
 struct llama_moe_cache::impl {
     // a GPU with its own budget and banks, it caches the layers assigned to it
+    using requant_set_fn = bool (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, int, size_t, int64_t);
+
     struct device {
         ggml_backend_t backend;
         ggml_backend_buffer_type_t buft;
+        requant_set_fn requant_fn = nullptr;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
 
@@ -479,10 +482,13 @@ struct llama_moe_cache::impl {
         int arm = -1; // i18: A/B arm of the token that pushed it (generation only), -1 otherwise
         bool cached = false; // i20: filter resident ranges, then read the cold ones with buffered ReadFile
         struct h2d_copy {
-            ggml_tensor * tensor;
-            const void  * src;
-            size_t        offset;
-            size_t        size;
+            ggml_tensor *  tensor;
+            const void  *  src;
+            size_t         offset;
+            size_t         size;
+            int            src_type = -1;
+            int64_t        nelem = 0;
+            requant_set_fn requant_fn = nullptr;
         };
         std::vector<h2d_copy> h2d;
     };
@@ -1145,6 +1151,11 @@ struct llama_moe_cache::impl {
                     }
                 }
                 for (const auto & h : job.h2d) {
+                    if (h.requant_fn && h.src_type >= 0 && h.src_type != (int) h.tensor->type) {
+                        if (h.requant_fn(nullptr, h.tensor, h.src, h.offset, h.src_type, h.size, h.nelem)) {
+                            continue;
+                        }
+                    }
                     ggml_backend_tensor_set(h.tensor, h.src, h.offset, h.size);
                 }
                 job.done->store(true, std::memory_order_release);
@@ -1371,6 +1382,9 @@ struct llama_moe_cache::impl {
                 auto & d = devices.emplace_back();
                 d.backend = backends[i];
                 d.buft    = bufts[i];
+                if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backends[i]))) {
+                    d.requant_fn = (requant_set_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_tensor_requant_async");
+                }
             }
         }
         if (devices.empty()) {
@@ -1516,9 +1530,20 @@ struct llama_moe_cache::impl {
             const char * v = getenv("LLAMA_MOE_CACHE_SG_Q4K");
             return v && atoi(v) != 0;
         }();
+        const ggml_type sg_quant_bt = [] {
+            const char * v = getenv("LLAMA_MOE_CACHE_SG_QUANT");
+            if (!v || !*v) { return GGML_TYPE_COUNT; }
+            if (strcmp(v, "q3_k") == 0) { return GGML_TYPE_Q3_K; }
+            return GGML_TYPE_COUNT;
+        }();
         auto bank_type_for = [&](const group & g, const ggml_tensor * t) -> ggml_type {
             const int32_t l0 = g.layers[0];
             const bool is_edge = (sg_et_lo_q > 0 && l0 < sg_et_lo_q) || (sg_et_hi_q > 0 && l0 >= (int32_t) model.layers.size() - sg_et_hi_q);
+            if (sg_quant_bt != GGML_TYPE_COUNT && is_supergraph_layer(l0) && !is_edge &&
+                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K) &&
+                (t->ne[0] % ggml_blck_size(sg_quant_bt) == 0)) {
+                return sg_quant_bt;
+            }
             if (sg_q3k && is_supergraph_layer(l0) && !is_edge &&
                 t->type == GGML_TYPE_Q4_K && (t->ne[0] % ggml_blck_size(GGML_TYPE_Q3_K) == 0)) {
                 return GGML_TYPE_Q3_K;
@@ -2186,6 +2211,16 @@ struct llama_moe_cache::impl {
                     const size_t dst_sz   = bank->nb[2];
                     if (bank->type != w->type) {
                         const int64_t nelem = w->ne[0] * w->ne[1];
+                        if (devices[g.id].requant_fn && bank->type == GGML_TYPE_Q3_K &&
+                            (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K)) {
+                            for (const auto & f : fills) {
+                                devices[g.id].requant_fn(devices[g.id].backend, bank,
+                                    (const uint8_t *) w->data + (size_t) f.expert * src_sz,
+                                    (size_t) f.slot * dst_sz, (int) w->type, src_sz, nelem);
+                                bytes_up += dst_sz;
+                            }
+                            continue;
+                        }
                         const auto to_float = ggml_get_type_traits(w->type)->to_float;
                         std::vector<uint8_t> q_all(fills.size() * dst_sz);
                         const size_t n_thr = std::min<size_t>(16, std::max<size_t>(1, fills.size()));
@@ -2907,6 +2942,16 @@ struct llama_moe_cache::impl {
             const size_t dst_sz      = bank->nb[2];
             if (bank->type != w->type) {
                 const int64_t nelem = w->ne[0] * w->ne[1];
+                if (devices[g.id].requant_fn && bank->type == GGML_TYPE_Q3_K &&
+                    (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K)) {
+                    for (const auto & f : fills) {
+                        devices[g.id].requant_fn(backend, bank,
+                            (const uint8_t *) w->data + (size_t) f.expert * src_sz,
+                            (size_t) f.slot * dst_sz, (int) w->type, src_sz, nelem);
+                        bytes += dst_sz;
+                    }
+                    continue;
+                }
                 rq_f32.resize(nelem);
                 rq_dst.resize(dst_sz);
                 const auto to_float = ggml_get_type_traits(w->type)->to_float;
@@ -3377,18 +3422,23 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                             if (slots[e] < g.n_slots) { pimpl->sg_hits[il].push_back(e); continue; }
                             if (added_layer >= max_per_layer) { continue; }
                             auto & l = pimpl->layers[il];
-                            bool same_type = true;
+                            const bool can_rq = pimpl->devices[g.id].requant_fn != nullptr;
+                            bool type_ok = true;
                             size_t exp_bytes = 0;
                             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                                if (g.banks[ip]->type != l.experts[ip]->type) { same_type = false; break; }
-                                exp_bytes += g.banks[ip]->nb[2];
+                                if (g.banks[ip]->type != l.experts[ip]->type &&
+                                    !(can_rq && g.banks[ip]->type == GGML_TYPE_Q3_K &&
+                                      (l.experts[ip]->type == GGML_TYPE_Q4_K || l.experts[ip]->type == GGML_TYPE_Q5_K))) {
+                                    type_ok = false; break;
+                                }
+                                exp_bytes += l.experts[ip]->nb[2];
                             }
-                            if (!same_type || total_bytes + exp_bytes > stage_cap) { continue; }
+                            if (!type_ok || total_bytes + exp_bytes > stage_cap) { continue; }
                             llama_moe_cache::impl::sg_staged item;
                             item.il = il; item.e = e; item.offs.resize(l.experts.size());
                             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                                 item.offs[ip] = total_bytes;
-                                total_bytes += g.banks[ip]->nb[2];
+                                total_bytes += l.experts[ip]->nb[2];
                             }
                             pimpl->sg_pend.push_back(std::move(item));
                             added_layer++;
@@ -3402,11 +3452,10 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                 stage.reserve(pimpl->sg_pend.size() * 3);
                 for (const auto & item : pimpl->sg_pend) {
                     const auto & l = pimpl->layers[item.il];
-                    const auto & g = pimpl->groups[l.ig];
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                        const size_t sz = g.banks[ip]->nb[2];
+                        const size_t src_sz = l.experts[ip]->nb[2];
                         stage.push_back({ pimpl->sg_stage_ptr + item.offs[ip],
-                            { (uint8_t *) l.experts[ip]->data + (size_t) item.e * sz, sz } });
+                            { (uint8_t *) l.experts[ip]->data + (size_t) item.e * src_sz, src_sz } });
                     }
                 }
                 if (mode == 4) {
@@ -3480,8 +3529,15 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                                 } else {
                                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                                         ggml_tensor * bank = g.banks[ip];
+                                        const ggml_tensor * w = l.experts[ip];
                                         const size_t dst_off = (size_t) f.slot * bank->nb[2];
-                                        ggml_backend_tensor_set_async(b, bank, pimpl->sg_stage_ptr + pimpl->sg_pend[k].offs[ip], dst_off, bank->nb[2]);
+                                        if (bank->type != w->type && pimpl->devices[g.id].requant_fn) {
+                                            pimpl->devices[g.id].requant_fn(b, bank,
+                                                pimpl->sg_stage_ptr + pimpl->sg_pend[k].offs[ip],
+                                                dst_off, (int) w->type, w->nb[2], w->ne[0] * w->ne[1]);
+                                        } else {
+                                            ggml_backend_tensor_set_async(b, bank, pimpl->sg_stage_ptr + pimpl->sg_pend[k].offs[ip], dst_off, bank->nb[2]);
+                                        }
                                         for (int sc = 0; sc < LLAMA_MOE_CACHE_SCALE_COUNT; ++sc) {
                                             if (g.scale_banks[ip][sc] != nullptr) {
                                                 const size_t rsz = (size_t) g.scale_rows[ip][sc] * sizeof(float);
@@ -3574,13 +3630,18 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                             }
                             if (added_layer >= max_per_layer) { continue; }
                             auto & l = pimpl->layers[il];
-                            bool same_type = true;
+                            const bool can_rq = pimpl->devices[g.id].requant_fn != nullptr;
+                            bool type_ok = true;
                             size_t exp_bytes = 0;
                             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                                if (g.banks[ip]->type != l.experts[ip]->type) { same_type = false; break; }
-                                exp_bytes += g.banks[ip]->nb[2];
+                                if (g.banks[ip]->type != l.experts[ip]->type &&
+                                    !(can_rq && g.banks[ip]->type == GGML_TYPE_Q3_K &&
+                                      (l.experts[ip]->type == GGML_TYPE_Q4_K || l.experts[ip]->type == GGML_TYPE_Q5_K))) {
+                                    type_ok = false; break;
+                                }
+                                exp_bytes += l.experts[ip]->nb[2];
                             }
-                            if (!same_type || total_bytes + exp_bytes > pass_cap || g.free_slots.empty()) { continue; }
+                            if (!type_ok || total_bytes + exp_bytes > pass_cap || g.free_slots.empty()) { continue; }
                             llama_moe_cache::impl::sg_staged item;
                             item.il = il;
                             item.e  = e;
@@ -3589,7 +3650,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                             item.offs.resize(l.experts.size());
                             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                                 item.offs[ip] = total_bytes;
-                                total_bytes += g.banks[ip]->nb[2];
+                                total_bytes += l.experts[ip]->nb[2];
                             }
                             pimpl->sg_pend.push_back(std::move(item));
                             added_layer++;
@@ -3610,13 +3671,17 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                 for (const auto & item : pimpl->sg_pend) {
                     const auto & l = pimpl->layers[item.il];
                     const auto & g = pimpl->groups[l.ig];
+                    auto rq_fn = pimpl->devices[g.id].requant_fn;
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                        const size_t sz = g.banks[ip]->nb[2];
+                        const ggml_tensor * w = l.experts[ip];
+                        const size_t src_sz = w->nb[2];
+                        const size_t dst_sz = g.banks[ip]->nb[2];
                         uint8_t * dst_host = pimpl->sg_stage_ptr + item.offs[ip];
                         stage.push_back({ dst_host,
-                            { (uint8_t *) l.experts[ip]->data + (size_t) item.e * sz, sz } });
+                            { (uint8_t *) w->data + (size_t) item.e * src_sz, src_sz } });
                         if (item.spare_slot >= 0) {
-                            h2d.push_back({ g.banks[ip], dst_host, (size_t) item.spare_slot * sz, sz });
+                            h2d.push_back({ g.banks[ip], dst_host, (size_t) item.spare_slot * dst_sz, src_sz,
+                                (int) w->type, w->ne[0] * w->ne[1], rq_fn });
                             for (int sc = 0; sc < LLAMA_MOE_CACHE_SCALE_COUNT; ++sc) {
                                 if (g.scale_banks[ip][sc] != nullptr) {
                                     const size_t rsz = (size_t) g.scale_rows[ip][sc] * sizeof(float);

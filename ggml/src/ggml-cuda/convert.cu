@@ -753,3 +753,143 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return nullptr;
     }
 }
+
+static __device__ __forceinline__ float make_q3_quants_dev(const float * __restrict__ x, int8_t * __restrict__ L) {
+    float maxv = 0.0f;
+    float amax = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float ax = fabsf(x[i]);
+        if (ax > amax) { amax = ax; maxv = x[i]; }
+    }
+    if (amax < 1e-15f) {
+        for (int i = 0; i < 16; ++i) { L[i] = 0; }
+        return 0.0f;
+    }
+    const float iscale = -4.0f / maxv;
+    float sumlx = 0.0f;
+    float suml2 = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        int l = __float2int_rn(iscale * x[i]);
+        l = max(-4, min(3, l));
+        L[i] = (int8_t) l;
+        const float w = x[i] * x[i];
+        sumlx += w * x[i] * (float) l;
+        suml2 += w * (float) (l * l);
+    }
+    for (int itry = 0; itry < 5; ++itry) {
+        int n_changed = 0;
+        for (int i = 0; i < 16; ++i) {
+            const float w = x[i] * x[i];
+            float slx = sumlx - w * x[i] * (float) L[i];
+            if (slx > 0.0f) {
+                float sl2 = suml2 - w * (float) (L[i] * L[i]);
+                int new_l = __float2int_rn(x[i] * sl2 / slx);
+                new_l = max(-4, min(3, new_l));
+                if (new_l != L[i]) {
+                    slx += w * x[i] * (float) new_l;
+                    sl2 += w * (float) (new_l * new_l);
+                    if (sl2 > 0.0f && slx * slx * suml2 > sumlx * sumlx * sl2) {
+                        L[i] = (int8_t) new_l;
+                        sumlx = slx;
+                        suml2 = sl2;
+                        ++n_changed;
+                    }
+                }
+            }
+        }
+        if (!n_changed) { break; }
+    }
+    for (int i = 0; i < 16; ++i) { L[i] = (int8_t) (L[i] + 4); }
+    return suml2 > 0.0f ? (sumlx / suml2) : 0.0f;
+}
+
+template <bool is_q5_k>
+static __global__ void requant_k_to_q3_k_kernel(const void * __restrict__ vx, block_q3_K * __restrict__ y, const int64_t nb) {
+    const int64_t ib = blockIdx.x;
+    if (ib >= nb) { return; }
+    const int tid = threadIdx.x;
+
+    __shared__ float  xs[QK_K];
+    __shared__ int8_t sL[QK_K];
+    __shared__ float  s_sc[16];
+    __shared__ int8_t s_qsc[16];
+
+    if constexpr (is_q5_k) {
+        dequantize_q5_K<float>(vx, ib, xs, tid);
+    } else {
+        if (tid < 32) {
+            dequantize_q4_K<float>(vx, ib, xs, tid);
+        }
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        s_sc[tid] = make_q3_quants_dev(xs + 16 * tid, sL + 16 * tid);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float max_scale = 0.0f;
+        float amax = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const float sc = fabsf(s_sc[j]);
+            if (sc > amax) { amax = sc; max_scale = s_sc[j]; }
+        }
+        uint8_t sc_bytes[12] = {};
+        if (max_scale != 0.0f) {
+            const float iscale = -32.0f / max_scale;
+            for (int j = 0; j < 16; ++j) {
+                int l = __float2int_rn(iscale * s_sc[j]);
+                l = max(-32, min(31, l)) + 32;
+                s_qsc[j] = (int8_t) (l - 32);
+                if (j < 8) { sc_bytes[j] = (uint8_t) (l & 0xF); }
+                else       { sc_bytes[j - 8] |= (uint8_t) ((l & 0xF) << 4); }
+                sc_bytes[8 + (j & 3)] |= (uint8_t) ((l >> 4) << (2 * (j >> 2)));
+            }
+            y[ib].d = __float2half(1.0f / iscale);
+        } else {
+            for (int j = 0; j < 16; ++j) { s_qsc[j] = 0; }
+            y[ib].d = __float2half(0.0f);
+        }
+        for (int b = 0; b < 12; ++b) { y[ib].scales[b] = sc_bytes[b]; }
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        const float d = __half2float(y[ib].d) * (float) s_qsc[tid];
+        if (d != 0.0f) {
+            const float inv_d = 1.0f / d;
+            for (int ii = 0; ii < 16; ++ii) {
+                int l = __float2int_rn(xs[16 * tid + ii] * inv_d);
+                l = max(-4, min(3, l));
+                sL[16 * tid + ii] = (int8_t) (l + 4);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        uint8_t hm = 0;
+        for (int b = 0; b < 8; ++b) {
+            int8_t v = sL[b * 32 + tid];
+            if (v > 3) {
+                hm |= (uint8_t) (1u << b);
+                v = (int8_t) (v - 4);
+            }
+            sL[b * 32 + tid] = v;
+        }
+        y[ib].hmask[tid] = hm;
+        y[ib].qs[tid]      = (uint8_t) (sL[tid]       | (sL[tid + 32]  << 2) | (sL[tid + 64]  << 4) | (sL[tid + 96]  << 6));
+        y[ib].qs[32 + tid] = (uint8_t) (sL[128 + tid] | (sL[160 + tid] << 2) | (sL[192 + tid] << 4) | (sL[224 + tid] << 6));
+    }
+}
+
+void ggml_cuda_requant_k_to_q3_k(const void * vx_d, void * dst_d, ggml_type src_type, int64_t nelem, cudaStream_t stream) {
+    const int64_t nb = nelem / QK_K;
+    if (nb <= 0) { return; }
+    if (src_type == GGML_TYPE_Q5_K) {
+        requant_k_to_q3_k_kernel<true><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q3_K *) dst_d, nb);
+    } else {
+        requant_k_to_q3_k_kernel<false><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q3_K *) dst_d, nb);
+    }
+}

@@ -4857,8 +4857,55 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+extern void ggml_cuda_requant_k_to_q3_k(const void * vx_d, void * dst_d, ggml_type src_type, int64_t nelem, cudaStream_t stream);
+
+static bool ggml_backend_cuda_set_tensor_requant_async(
+        ggml_backend_t backend, ggml_tensor * dst_tensor,
+        const void * src_host, size_t dst_offset,
+        int src_type_int, size_t src_bytes, int64_t nelem) {
+    const ggml_type src_type = (ggml_type) src_type_int;
+    if ((src_type != GGML_TYPE_Q4_K && src_type != GGML_TYPE_Q5_K) ||
+        dst_tensor->type != GGML_TYPE_Q3_K || (nelem % QK_K) != 0) {
+        return false;
+    }
+    uint8_t * dst_ptr = (uint8_t *) dst_tensor->data + dst_offset;
+    if (backend != nullptr) {
+        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+        ggml_cuda_set_device(cuda_ctx->device);
+        cudaStream_t stream = cuda_ctx->stream();
+        ggml_cuda_pool_alloc<uint8_t> d_src(cuda_ctx->pool(), src_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(d_src.get(), src_host, src_bytes, cudaMemcpyHostToDevice, stream));
+        ggml_cuda_requant_k_to_q3_k(d_src.get(), dst_ptr, src_type, nelem, stream);
+        return true;
+    }
+    // Worker thread path (backend == nullptr): thread_local scratch on cudaStreamPerThread
+    ggml_backend_cuda_buffer_context * bctx = (ggml_backend_cuda_buffer_context *) dst_tensor->buffer->context;
+    ggml_cuda_set_device(bctx->device);
+    struct tl_scratch {
+        uint8_t * ptr = nullptr;
+        size_t    cap = 0;
+        int       dev = -1;
+        ~tl_scratch() { if (ptr) { cudaFree(ptr); } }
+    };
+    thread_local tl_scratch sc;
+    if (sc.dev != bctx->device || sc.cap < src_bytes) {
+        if (sc.ptr) { cudaFree(sc.ptr); sc.ptr = nullptr; sc.cap = 0; }
+        const size_t alloc_sz = std::max<size_t>(src_bytes, 4ULL << 20);
+        CUDA_CHECK(cudaMalloc(&sc.ptr, alloc_sz));
+        sc.cap = alloc_sz;
+        sc.dev = bctx->device;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(sc.ptr, src_host, src_bytes, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    ggml_cuda_requant_k_to_q3_k(sc.ptr, dst_ptr, src_type, nelem, cudaStreamPerThread);
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_set_tensor_requant_async") == 0) {
+        return (void *) ggml_backend_cuda_set_tensor_requant_async;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
