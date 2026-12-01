@@ -2482,7 +2482,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
-                // llama-fn debug: LLAMA_NAN_CHECK=1 logs outputs with non-finite logits (position = output index in the batch)
+                // moe-cache debug: LLAMA_NAN_CHECK=1 logs outputs with non-finite logits (position = output index in the batch)
                 static const bool nan_check = [] { const char * v = getenv("LLAMA_NAN_CHECK"); return v && atoi(v) != 0; }();
                 static int64_t n_ubatch_seen = 0;
                 n_ubatch_seen++;

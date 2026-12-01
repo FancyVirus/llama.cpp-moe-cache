@@ -2165,7 +2165,7 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
-// llama-fn i16.1: GGML_SCHED_TIMERS=1 also laps the parts of copy_input per split backend, for the current compute:
+// moe-cache i16.1: GGML_SCHED_TIMERS=1 also laps the parts of copy_input per split backend, for the current compute:
 // [0] drain before overwriting (event wait or full synchronize), [1] copy callback (MoE cache), [2] fallback syncs, [3] blocking copy
 static int64_t g_ci_cur[GGML_SCHED_MAX_BACKENDS][4];
 static bool    g_ci_on = false;
@@ -2419,7 +2419,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
-// llama-fn i14.1: GGML_SCHED_TIMERS=1 sums the wall time of each phase of compute_splits, by kind of split (CPU or GPU),
+// moe-cache i14.1: GGML_SCHED_TIMERS=1 sums the wall time of each phase of compute_splits, by kind of split (CPU or GPU),
 // for short graph computes (< 400 ms, generation) and long ones (prompt batches); logged and reset in ggml_backend_sched_free
 //   wait  = copying the non-weight inputs: blocks on the events/streams of the backends that produce them
 //   pref  = ggml_backend_sched_prefetch_inputs (queues device->host copies of the next split's inputs)
