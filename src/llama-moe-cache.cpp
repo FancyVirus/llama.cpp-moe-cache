@@ -3658,7 +3658,9 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             for (const auto & g : pimpl->groups) {
                 if (!pimpl->is_supergraph_layer(g.layers[0]) && !pimpl->is_full_resident_layer(g.layers[0])) { edge_uses_dstage = true; break; }
             }
-            const bool have_pinned = !edge_uses_dstage && !pimpl->dstages.empty() && pimpl->dstages[0] != nullptr && pimpl->dstages[0]->base != nullptr;
+            // Keep SG refresh staging in pageable sg_stage_buf so async H2D/requant cannot race with dstages[0] reuse
+            const bool have_pinned = false;
+            (void) edge_uses_dstage;
             const size_t stage_cap = (mode == 4)
                 ? (have_pinned ? (2 * pimpl->dstages[0]->cap) : (128ULL << 20))
                 : (have_pinned ? std::min<size_t>(64ULL << 20, pimpl->dstages[0]->cap) : (64ULL << 20));
@@ -3869,7 +3871,9 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             for (const auto & g : pimpl->groups) {
                 if (!pimpl->is_supergraph_layer(g.layers[0]) && !pimpl->is_full_resident_layer(g.layers[0])) { edge_uses_dstage = true; break; }
             }
-            const bool have_pinned = !edge_uses_dstage && !pimpl->dstages.empty() && pimpl->dstages[0] != nullptr && pimpl->dstages[0]->base != nullptr;
+            // Keep SG refresh staging in pageable sg_stage_buf so async H2D/requant cannot race with dstages[0] reuse
+            const bool have_pinned = false;
+            (void) edge_uses_dstage;
             const size_t stage_cap = (mode == 2)
                 ? (have_pinned ? (2 * pimpl->dstages[0]->cap) : (128ULL << 20))
                 : (have_pinned ? std::min<size_t>(64ULL << 20, pimpl->dstages[0]->cap) : (64ULL << 20));
