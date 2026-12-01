@@ -2798,7 +2798,7 @@ struct llama_moe_cache::impl {
                 for (const auto & r : mr)     { tm.prefetch_bytes += r.size; }
                 for (const auto & r : mr_cpu) { tm.prefetch_bytes += r.size; }
             }
-            if (pf_ws_on && to_worker && n_tok == 1 && !mr_cpu.empty()) {
+            if (pf_ws_on && to_worker && n_tok <= 8 && !mr_cpu.empty()) {
                 llama_ranges_resident(mr_cpu, ws_resident);
                 const int a = defer_on ? 1 : 0;
                 size_t k = 0;

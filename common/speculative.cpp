@@ -2768,11 +2768,11 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     struct seq_info {
         size_t cache_size = 0; // number of tokens in n-gram cache
 
-        float    ema_acc        = 0.50f; // warm neutral prior
+        float    ema_acc        = 0.25f; // conservative cold prior to cut 0-accept verify stalls
         uint32_t miss_streak    = 0;     // consecutive 0-accept verifications
         uint32_t hit_streak     = 0;     // consecutive >0-accept verifications
         uint32_t cooldown_steps = 0;     // 1-token decode steps before next cold probe
-        uint32_t cooldown_len   = 8;     // backs off 8 -> 16 -> 24 on repeated 0-accept probes
+        uint32_t cooldown_len   = 16;    // backs off 16 -> 32 -> 64 on repeated 0-accept probes
         uint16_t cur_n_draft    = 1;     // cold-start at 1 to cut miss cost; ramps 1->3->5->6 on full accept
         uint16_t last_drafted   = 0;
 
@@ -2857,11 +2857,11 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             common_ngram_cache_merge(sinfo.ngram_cache_dynamic, sinfo.ngram_cache_context);
         }
         sinfo.cache_size     = 0;
-        sinfo.ema_acc        = 0.50f;
+        sinfo.ema_acc        = 0.25f;
         sinfo.miss_streak    = 0;
         sinfo.hit_streak     = 0;
         sinfo.cooldown_steps = 0;
-        sinfo.cooldown_len   = 8;
+        sinfo.cooldown_len   = 16;
         sinfo.cur_n_draft    = std::min<uint16_t>(1, n_draft);
         sinfo.last_drafted   = 0;
         sinfo.ngram_cache_context.clear();
@@ -2957,12 +2957,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             sinfo.hit_streak = 0;
             sinfo.miss_streak++;
             sinfo.cur_n_draft = std::max<uint16_t>(1, sinfo.cur_n_draft - 1);
-            const uint32_t miss_limit = (sinfo.ema_acc < 0.40f)
-                ? 2u
-                : 3u;
+            const uint32_t miss_limit = (sinfo.ema_acc < 0.25f)
+                ? 1u
+                : (sinfo.ema_acc < 0.50f ? 2u : 3u);
             if (sinfo.miss_streak >= miss_limit) {
                 sinfo.cooldown_steps = sinfo.cooldown_len;
-                sinfo.cooldown_len   = std::min<uint32_t>(sinfo.cooldown_len + 8, 24);
+                sinfo.cooldown_len   = std::min<uint32_t>(sinfo.cooldown_len * 2, 64);
                 sinfo.miss_streak    = 0;
                 sinfo.cur_n_draft    = 1;
             }
