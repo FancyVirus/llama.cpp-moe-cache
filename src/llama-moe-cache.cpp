@@ -655,6 +655,10 @@ struct llama_moe_cache::impl {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_SYNC_FULL");
         return v && atoi(v) != 0;
     }();
+    const bool sg_prompt = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_PROMPT");
+        return v && atoi(v) != 0;
+    }();
     struct sg_h2d_entry { int32_t il; int32_t e; int32_t slot; };
     std::vector<sg_h2d_entry> sg_h2d_commit;
 
@@ -3169,7 +3173,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
         }
         pimpl->sg_d2h_mode    = 0;
         pimpl->sg_decode_step = 0;
-        pimpl->sg_refresh_mode = (n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
+        pimpl->sg_refresh_mode = (pimpl->sg_prompt || n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
     } else if (pimpl->sg_async_refresh) {
         pimpl->sg_decode_step += n_tokens;
         const int64_t step = pimpl->sg_decode_step;
