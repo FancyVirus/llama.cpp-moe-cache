@@ -94,3 +94,26 @@ template<typename dst_t, typename src_t>
         return float(x);
     }
 }
+
+static __device__ __forceinline__ void store_q8_1_float4(block_q8_1 * __restrict__ q8_1_row, const int i, const float4 v) {
+    const int lane8 = i & 7;
+    const int ib    = i >> 3;
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 4, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1, 8));
+    const float d  = amax / 127.0f;
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q0 = __float2int_rn(v.x * id);
+    const int q1 = __float2int_rn(v.y * id);
+    const int q2 = __float2int_rn(v.z * id);
+    const int q3 = __float2int_rn(v.w * id);
+    ((int32_t *) q8_1_row[ib].qs)[lane8] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+    float sum = (float) (q0 + q1 + q2 + q3);
+    sum += __shfl_xor_sync(0xffffffff, sum, 4, 8);
+    sum += __shfl_xor_sync(0xffffffff, sum, 2, 8);
+    sum += __shfl_xor_sync(0xffffffff, sum, 1, 8);
+    if (lane8 == 0) {
+        q8_1_row[ib].ds = make_half2(__float2half(d), __float2half(d * sum));
+    }
+}
