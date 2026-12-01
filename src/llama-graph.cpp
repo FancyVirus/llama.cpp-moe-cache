@@ -2473,9 +2473,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(logits, "ffn_moe_logits_biased", il);
     }
 
-    if (moe_cache != nullptr && n_tokens == 1 && moe_cache->is_supergraph(il)) {
+    if (moe_cache != nullptr && moe_cache->is_supergraph(il)) {
         if (ggml_tensor * dst = moe_cache->sg_logits_dst(il); dst != nullptr && dst->ne[0] == n_expert) {
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, logits, dst));
+            if (n_tokens == 1) {
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, logits, dst));
+            } else {
+                ggml_tensor * p = gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID
+                    ? ggml_sigmoid(ctx0, logits) : ggml_soft_max(ctx0, logits);
+                ggml_tensor * s = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, p)));
+                ggml_build_forward_expand(gf, ggml_add_inplace(ctx0, dst, ggml_reshape_2d(ctx0, s, n_expert, 1)));
+            }
         }
     }
 
