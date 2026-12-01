@@ -2957,8 +2957,8 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             sinfo.hit_streak = 0;
             sinfo.miss_streak++;
             sinfo.cur_n_draft = std::max<uint16_t>(1, sinfo.cur_n_draft - 1);
-            const uint32_t miss_limit = (sinfo.ema_acc < 0.25f)
-                ? (sinfo.cooldown_len >= 16 ? 2u : 3u)
+            const uint32_t miss_limit = (sinfo.ema_acc < 0.40f)
+                ? 2u
                 : 3u;
             if (sinfo.miss_streak >= miss_limit) {
                 sinfo.cooldown_steps = sinfo.cooldown_len;
