@@ -252,7 +252,9 @@ void ggml_cuda_mul_mat_q(
             ncols_opt = ne12;
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
-            ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            // Shared multi-layer MoE cache banks have ne02 >> 512 (~100 active slots/layer); cap divisor so J_best doesn't collapse to 8.
+            const int64_t n_exp_eff = ne02 > 512 ? std::min<int64_t>(ne02, 128) : ne02;
+            ncols_opt = (ne12*n_expert_used + n_exp_eff - 1) / n_exp_eff;
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
