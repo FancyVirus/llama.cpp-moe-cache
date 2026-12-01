@@ -495,6 +495,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         if (ncols_dst == 1 && small_k == 2) {
             return 1;
         }
+        if (ncols_dst == 1 && small_k == 3) {
+            return 2;
+        }
         switch (ncols_dst) {
             case 1:
             case 2:
@@ -649,6 +652,8 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
             return true;
@@ -661,7 +666,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
-                if (small_k == 2) {
+                if (small_k == 2 || small_k == 3) {
                     return 2;
                 }
                 if (small_k == 1) {
@@ -1433,8 +1438,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
             const bool use_tiny_k = table_id == MMVQ_PARAMETERS_GENERIC &&
                                     blocks_per_row_x <= blocks_per_iter_1warp &&
                                     should_use_small_k(c_ncols_dst);
+            const bool use_2warp_k = table_id == MMVQ_PARAMETERS_GENERIC &&
+                                     blocks_per_row_x <= 2 * blocks_per_iter_1warp &&
+                                     should_use_small_k(c_ncols_dst);
             if (use_tiny_k) {
                 launch(std::integral_constant<int, 2>{}, std::false_type{});
+            } else if (use_2warp_k) {
+                launch(std::integral_constant<int, 3>{}, std::false_type{});
             } else if (should_use_small_k(c_ncols_dst)) {
                 launch(std::integral_constant<int, 1>{}, std::false_type{});
             } else if (should_halve_iters()) {

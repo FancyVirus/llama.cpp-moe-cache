@@ -57,11 +57,11 @@ static llama_token get_token(const std::vector<llama_token> & inp, const std::ve
 }
 
 // If sample size or percentage are below these thresholds the draft is aborted early:
-// Allow high-confidence 1->1 bigrams (>=75%) to lift novel prose while suppressing noisy drafts.
-constexpr int    draft_min_sample_size_lax[LLAMA_NGRAM_MAX] = {  6,  3,  1,  1};
-constexpr int        draft_min_percent_lax[LLAMA_NGRAM_MAX] = { 75, 70, 55, 50};
-constexpr int draft_min_sample_size_strict[LLAMA_NGRAM_MAX] = {  8,  4,  2,  1};
-constexpr int     draft_min_percent_strict[LLAMA_NGRAM_MAX] = { 80, 80, 66, 95};
+// Allow high-confidence within-context 1->1 bigrams (>=85%) while keeping cross-prompt strict[0] off.
+constexpr int    draft_min_sample_size_lax[LLAMA_NGRAM_MAX] = {  8,  3,  1,  1};
+constexpr int        draft_min_percent_lax[LLAMA_NGRAM_MAX] = { 85, 70, 55, 50};
+constexpr int draft_min_sample_size_strict[LLAMA_NGRAM_MAX] = {999,  4,  2,  1};
+constexpr int     draft_min_percent_strict[LLAMA_NGRAM_MAX] = { 95, 80, 66, 95};
 
 // Helper function that tries to draft a token from only the static ngram cache:
 static llama_token try_draft(common_ngram_cache & nc_static, const common_ngram ngram_static) {
