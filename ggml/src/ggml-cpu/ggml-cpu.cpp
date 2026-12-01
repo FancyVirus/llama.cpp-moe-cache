@@ -664,7 +664,7 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
-extern "C" void ggml_cpu_mmid_set_steal(int v); // llama-fn i21, ggml-cpu.c
+extern "C" void ggml_cpu_mmid_set_steal(int v); // moe-cache i21, ggml-cpu.c
 
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_cpu_mmid_set_steal") == 0) {

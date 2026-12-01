@@ -1643,8 +1643,8 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
     return ptr;
 }
 
-// llama-fn i14.1: GGML_MMID_STEAL=1 splits one-token expert matmuls into 4 chunks per thread (work stealing); off by default
-// llama-fn i21: settable at runtime through the CPU backend's proc address "ggml_cpu_mmid_set_steal" (-1 = use the env)
+// moe-cache i14.1: GGML_MMID_STEAL=1 splits one-token expert matmuls into 4 chunks per thread (work stealing); off by default
+// moe-cache i21: settable at runtime through the CPU backend's proc address "ggml_cpu_mmid_set_steal" (-1 = use the env)
 static volatile int g_mmid_steal_override = -1;
 void ggml_cpu_mmid_set_steal(int v) { g_mmid_steal_override = v; }
 
@@ -1977,7 +1977,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
 
         if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
             if (nr1 == 1 && !disable_chunking && ggml_mmid_steal()) {
-                // llama-fn i14.1: one token per expert, 4 chunks per thread so idle threads take over rows of a thread
+                // moe-cache i14.1: one token per expert, 4 chunks per thread so idle threads take over rows of a thread
                 // stalled on a page fault; each row is one vec_dot, so the output is bit-identical
                 nchunk0 = MIN(nr0, (int64_t) nth * 4);
                 nchunk1 = 1;
