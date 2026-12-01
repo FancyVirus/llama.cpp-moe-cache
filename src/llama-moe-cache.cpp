@@ -665,6 +665,14 @@ struct llama_moe_cache::impl {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_PROMPT");
         return v && atoi(v) != 0;
     }();
+    const bool sg_fast_sync = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_FAST_SYNC");
+        return v && atoi(v) != 0;
+    }();
+    const bool sg_fast_sync_periodic = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_FAST_SYNC_PERIODIC");
+        return v && atoi(v) != 0;
+    }();
     struct sg_h2d_entry { int32_t il; int32_t e; int32_t slot; };
     std::vector<sg_h2d_entry> sg_h2d_commit;
 
@@ -3215,7 +3223,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             pimpl->sg_last_edge_step = step;
         }
         bool do_sync_full = false;
-        if (pimpl->sg_refresh_n > 0 && n_tokens == 1) {
+        if (!pimpl->sg_fast_sync && pimpl->sg_refresh_n > 0 && n_tokens == 1) {
             if (pimpl->sg_sync_stage == 0) {
                 do_sync_full = true;
                 pimpl->sg_sync_stage = (step >= pimpl->sg_refresh_first) ? 2 : 1;
@@ -3249,15 +3257,17 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
     }
 
     if (pimpl->sg_async_refresh) {
-        // 1. If 1-chunk prompt D2H is ready on step 1, stage + wait now before commit
+        // 1. Fast-sync (mode=4) or prompt-sum (mode=3) staging
         const bool stage_now = (pimpl->sg_d2h_mode != 0 && !pimpl->sg_stage_done);
-        if (stage_now && (pimpl->sg_prompt_active || (pimpl->sg_decode_step == 1 && pimpl->sg_d2h_mode == 3))) {
+        if (stage_now && (pimpl->sg_d2h_mode == 4 || pimpl->sg_prompt_active || (pimpl->sg_decode_step == 1 && pimpl->sg_d2h_mode == 3))) {
             const int32_t mode = pimpl->sg_d2h_mode;
             pimpl->sg_d2h_mode = 0;
             const int32_t n_layers = (int32_t) pimpl->layers.size();
             const int32_t k_top = pimpl->n_expert_used;
             const bool have_pinned = !pimpl->dstages.empty() && pimpl->dstages[0] != nullptr && pimpl->dstages[0]->base != nullptr;
-            const size_t stage_cap = have_pinned ? std::min<size_t>(64ULL << 20, pimpl->dstages[0]->cap) : (64ULL << 20);
+            const size_t stage_cap = (mode == 4)
+                ? (have_pinned ? (2 * pimpl->dstages[0]->cap) : (128ULL << 20))
+                : (have_pinned ? std::min<size_t>(64ULL << 20, pimpl->dstages[0]->cap) : (64ULL << 20));
             std::vector<std::pair<uint8_t *, llama_memory_range>> stage;
             size_t total_bytes = 0;
             pimpl->sg_pend.clear();
@@ -3265,7 +3275,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             std::vector<int32_t> top_idx;
             std::vector<bool> dev_synced(pimpl->devices.size(), false);
             for (int pass = 0; pass < 2; ++pass) {
-                if (pass == 1 && (mode == 1 || (mode != 3 && sg_refresh_edge_only_enabled()))) { break; }
+                if (pass == 1 && (mode == 1 || (mode != 3 && mode != 4 && sg_refresh_edge_only_enabled()))) { break; }
                 for (auto & g : pimpl->groups) {
                     if (g.sg_logits_bank == nullptr) { continue; }
                     if (pass == 0 && !dev_synced[g.id]) {
@@ -3278,12 +3288,12 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                         const int32_t il = g.sg_layers[s];
                         const bool is_edge = sg_is_edge_tier_layer(il, n_layers);
                         if ((pass == 0) != is_edge) { continue; }
-                        const int32_t max_per_layer = is_edge ? 2 : 1;
+                        const int32_t max_per_layer = (mode == 4) ? 4 : (is_edge ? 2 : 1);
                         const float * row = (g.sg_logits_ptr ? g.sg_logits_ptr : g.sg_logits_host.data()) + s * (size_t) n_exp;
                         const int32_t * slots = (const int32_t *) pimpl->layers[il].slot_map->data;
                         top_idx.resize(n_exp);
                         for (int32_t i = 0; i < n_exp; ++i) { top_idx[i] = i; }
-                        const int32_t k = std::min(is_edge ? k_top : std::min(k_top, 6), n_exp);
+                        const int32_t k = std::min((mode == 4 || is_edge) ? k_top : std::min(k_top, 6), n_exp);
                         std::partial_sort(top_idx.begin(), top_idx.begin() + k, top_idx.end(),
                             [row](int32_t a, int32_t b) { return row[a] > row[b]; });
                         int32_t added_layer = 0;
@@ -3324,14 +3334,40 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                             { (uint8_t *) l.experts[ip]->data + (size_t) item.e * sz, sz } });
                     }
                 }
-                pimpl->sg_stage_done = std::make_shared<std::atomic<bool>>(false);
-                pimpl->worker_push_stage(std::move(stage), pimpl->sg_stage_done, &pimpl->sg_stage_outstanding);
-            }
-            if (pimpl->sg_prompt_active) {
+                if (mode == 4) {
+                    // Batched cross-layer prefetch + 4-thread parallel copy into pinned RAM (0 graph flips!)
+                    llama_memory_ranges mr;
+                    mr.reserve(stage.size());
+                    for (const auto & c : stage) { mr.push_back(c.second); }
+                    llama_prefetch(std::move(mr));
+                    const size_t n_thr = std::min<size_t>(4, std::max<size_t>(1, stage.size()));
+                    if (n_thr > 1) {
+                        std::vector<std::thread> pool;
+                        pool.reserve(n_thr - 1);
+                        for (size_t t = 1; t < n_thr; ++t) {
+                            pool.emplace_back([&, t]() {
+                                for (size_t i = t; i < stage.size(); i += n_thr) {
+                                    memcpy(stage[i].first, stage[i].second.addr, stage[i].second.size);
+                                }
+                            });
+                        }
+                        for (size_t i = 0; i < stage.size(); i += n_thr) {
+                            memcpy(stage[i].first, stage[i].second.addr, stage[i].second.size);
+                        }
+                        for (auto & th : pool) { th.join(); }
+                    } else {
+                        for (const auto & c : stage) { memcpy(c.first, c.second.addr, c.second.size); }
+                    }
+                    pimpl->sg_stage_done = std::make_shared<std::atomic<bool>>(true);
+                    // Fall through immediately to atomic commit below!
+                } else {
+                    pimpl->sg_stage_done = std::make_shared<std::atomic<bool>>(false);
+                    pimpl->worker_push_stage(std::move(stage), pimpl->sg_stage_done, &pimpl->sg_stage_outstanding);
+                    return pimpl->sg_refresh_mode != prev;
+                }
+            } else if (mode != 4) {
                 return pimpl->sg_refresh_mode != prev;
             }
-            // 1-chunk prompt: let worker stage in the background while tokens 1..N decode (0 ms wait!)
-            return pimpl->sg_refresh_mode != prev;
         }
 
         // 2. Atomically commit background-staged misses into VRAM (zero quarantine holes during NVMe read!)
@@ -3510,19 +3546,35 @@ void llama_moe_cache::end_decode_step(int64_t n_tokens) {
         if (pimpl->sg_prompt_staged && (step == 1 || step == pimpl->sg_refresh_first)) {
             return;
         }
+        bool fast_sync_now = false;
+        if (pimpl->sg_fast_sync && pimpl->sg_refresh_n > 0) {
+            if (pimpl->sg_sync_stage == 0) {
+                fast_sync_now = true;
+                pimpl->sg_sync_stage = (step >= pimpl->sg_refresh_first) ? 2 : 1;
+            } else if (pimpl->sg_sync_stage == 1 && pimpl->sg_sync_full && step >= pimpl->sg_refresh_first) {
+                fast_sync_now = true;
+                pimpl->sg_sync_stage = 2;
+            }
+        }
         const bool full_ref = pimpl->sg_refresh_n > 0 &&
             step >= pimpl->sg_refresh_first &&
             (step - pimpl->sg_last_full_step) >= pimpl->sg_refresh_n;
         const bool edge_ref = pimpl->sg_refresh_edge_n > 0 &&
             (step - pimpl->sg_last_edge_step) >= pimpl->sg_refresh_edge_n;
-        if (!full_ref && !edge_ref) {
-            return;
-        }
-        pimpl->sg_last_edge_step = step;
-        if (full_ref) {
+        if (fast_sync_now || (pimpl->sg_fast_sync_periodic && full_ref)) {
             pimpl->sg_last_full_step = step;
+            pimpl->sg_last_edge_step = step;
+            pimpl->sg_d2h_mode = 4;
+        } else {
+            if (!full_ref && !edge_ref) {
+                return;
+            }
+            pimpl->sg_last_edge_step = step;
+            if (full_ref) {
+                pimpl->sg_last_full_step = step;
+            }
+            pimpl->sg_d2h_mode = full_ref ? 2 : 1;
         }
-        pimpl->sg_d2h_mode = full_ref ? 2 : 1;
     }
     for (auto & g : pimpl->groups) {
         if (g.sg_logits_bank != nullptr) {
