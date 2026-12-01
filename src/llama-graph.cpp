@@ -2657,7 +2657,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const int32_t d_la = moe_cache->lookahead_dist();
         const int32_t nl   = il + d_la;
         ggml_tensor * next_gate = (k_la > 0 && nl < (int32_t) model.layers.size() &&
-                !(n_tokens <= moe_cache->supergraph_max_tok() && moe_cache->is_supergraph(nl))) ? model.layers[nl].ffn_gate_inp : nullptr;
+                !(n_tokens <= moe_cache->supergraph_max_tok() && (moe_cache->is_supergraph(il) || moe_cache->is_supergraph(nl)))) ? model.layers[nl].ffn_gate_inp : nullptr;
         if (next_gate != nullptr && next_gate->buffer == gate_inp->buffer &&
                 next_gate->ne[0] == cur->ne[0] && next_gate->ne[1] == n_expert) {
             ggml_tensor * pred_logits = ggml_mul_mat(ctx0, next_gate, cur); // [n_expert, n_tokens]

@@ -893,3 +893,147 @@ void ggml_cuda_requant_k_to_q3_k(const void * vx_d, void * dst_d, ggml_type src_
         requant_k_to_q3_k_kernel<false><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q3_K *) dst_d, nb);
     }
 }
+
+static __device__ __forceinline__ float make_qkx2_q2_dev(const float * __restrict__ x, uint8_t * __restrict__ L, float * __restrict__ the_min) {
+    float minv = x[0];
+    float maxv = x[0];
+    float sum_w = fabsf(x[0]);
+    float sum_x = sum_w * x[0];
+    for (int i = 1; i < 16; ++i) {
+        if (x[i] < minv) { minv = x[i]; }
+        if (x[i] > maxv) { maxv = x[i]; }
+        const float w = fabsf(x[i]);
+        sum_w += w;
+        sum_x += w * x[i];
+    }
+    if (minv > 0.0f) { minv = 0.0f; }
+    if (maxv == minv) {
+        for (int i = 0; i < 16; ++i) { L[i] = 0; }
+        *the_min = -minv;
+        return 0.0f;
+    }
+    const float inv_range = 1.0f / (maxv - minv);
+    float iscale = 3.0f * inv_range;
+    float scale  = (maxv - minv) * (1.0f / 3.0f);
+    float best_error = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        int l = __float2int_rn(iscale * (x[i] - minv));
+        l = max(0, min(3, l));
+        L[i] = (uint8_t) l;
+        const float diff = fabsf(scale * (float) l + minv - x[i]);
+        best_error += fabsf(x[i]) * diff;
+    }
+    uint8_t Laux[16];
+    for (int is = 0; is <= 15; ++is) {
+        iscale = (2.5f + 0.1f * (float) is) * inv_range;
+        float sum_l = 0.0f, sum_l2 = 0.0f, sum_xl = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            int l = __float2int_rn(iscale * (x[i] - minv));
+            l = max(0, min(3, l));
+            Laux[i] = (uint8_t) l;
+            const float w = fabsf(x[i]);
+            sum_l  += w * (float) l;
+            sum_l2 += w * (float) (l * l);
+            sum_xl += w * (float) l * x[i];
+        }
+        const float D = sum_w * sum_l2 - sum_l * sum_l;
+        if (D > 0.0f) {
+            float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D;
+            float this_min   = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+            if (this_min > 0.0f) {
+                this_min = 0.0f;
+                this_scale = sum_xl / sum_l2;
+            }
+            float cur_error = 0.0f;
+            for (int i = 0; i < 16; ++i) {
+                const float diff = fabsf(this_scale * (float) Laux[i] + this_min - x[i]);
+                cur_error += fabsf(x[i]) * diff;
+            }
+            if (cur_error < best_error) {
+                for (int i = 0; i < 16; ++i) { L[i] = Laux[i]; }
+                best_error = cur_error;
+                scale = this_scale;
+                minv  = this_min;
+            }
+        }
+    }
+    *the_min = -minv;
+    return scale;
+}
+
+template <bool is_q5_k>
+static __global__ void requant_k_to_q2_k_kernel(const void * __restrict__ vx, block_q2_K * __restrict__ y, const int64_t nb) {
+    const int64_t ib = blockIdx.x;
+    if (ib >= nb) { return; }
+    const int tid = threadIdx.x;
+
+    __shared__ float   xs[QK_K];
+    __shared__ uint8_t sL[QK_K];
+    __shared__ float   s_sc[16];
+    __shared__ float   s_mn[16];
+
+    if constexpr (is_q5_k) {
+        dequantize_q5_K<float>(vx, ib, xs, tid);
+    } else {
+        if (tid < 32) {
+            dequantize_q4_K<float>(vx, ib, xs, tid);
+        }
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        s_sc[tid] = make_qkx2_q2_dev(xs + 16 * tid, sL + 16 * tid, &s_mn[tid]);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float max_scale = 0.0f;
+        float max_min   = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            if (s_sc[j] > max_scale) { max_scale = s_sc[j]; }
+            if (s_mn[j] > max_min)   { max_min   = s_mn[j]; }
+        }
+        const float q4scale = 15.0f;
+        const float inv_sc = max_scale > 0.0f ? (q4scale / max_scale) : 0.0f;
+        const float inv_mn = max_min   > 0.0f ? (q4scale / max_min)   : 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const int ls = max_scale > 0.0f ? max(0, min(15, __float2int_rn(inv_sc * s_sc[j]))) : 0;
+            const int lm = max_min   > 0.0f ? max(0, min(15, __float2int_rn(inv_mn * s_mn[j]))) : 0;
+            y[ib].scales[j] = (uint8_t) (ls | (lm << 4));
+        }
+        y[ib].dm = make_half2(
+            __float2half(max_scale > 0.0f ? (max_scale / q4scale) : 0.0f),
+            __float2half(max_min   > 0.0f ? (max_min   / q4scale) : 0.0f));
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        const uint8_t scb = y[ib].scales[tid];
+        const float2 dm2  = __half22float2(y[ib].dm);
+        const float d     = dm2.x * (float) (scb & 0xF);
+        if (d != 0.0f) {
+            const float dm    = dm2.y * (float) (scb >> 4);
+            const float inv_d = 1.0f / d;
+            for (int ii = 0; ii < 16; ++ii) {
+                int l = __float2int_rn((xs[16 * tid + ii] + dm) * inv_d);
+                sL[16 * tid + ii] = (uint8_t) max(0, min(3, l));
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        y[ib].qs[tid]      = (uint8_t) (sL[tid]       | (sL[tid + 32]  << 2) | (sL[tid + 64]  << 4) | (sL[tid + 96]  << 6));
+        y[ib].qs[32 + tid] = (uint8_t) (sL[128 + tid] | (sL[160 + tid] << 2) | (sL[192 + tid] << 4) | (sL[224 + tid] << 6));
+    }
+}
+
+void ggml_cuda_requant_k_to_q2_k(const void * vx_d, void * dst_d, ggml_type src_type, int64_t nelem, cudaStream_t stream) {
+    const int64_t nb = nelem / QK_K;
+    if (nb <= 0) { return; }
+    if (src_type == GGML_TYPE_Q5_K) {
+        requant_k_to_q2_k_kernel<true><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q2_K *) dst_d, nb);
+    } else {
+        requant_k_to_q2_k_kernel<false><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q2_K *) dst_d, nb);
+    }
+}

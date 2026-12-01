@@ -760,6 +760,14 @@ struct llama_moe_cache::impl {
         if (il < 0 || il >= (int32_t) sg_mask.size()) { return false; }
         return sg_mask[il] != 0;
     }
+    const bool evict_enabled = [] { const char * v = getenv("LLAMA_MOE_CACHE_EVICT"); return !v || atoi(v) != 0; }();
+    bool should_evict_layer(int32_t il) const {
+        return evict_enabled && !(!is_supergraph_layer(il) && (supergraph_edge_lo > 0 || supergraph_edge_hi > 0));
+    }
+    static bool is_gpu_requant_pair(ggml_type dst_t, ggml_type src_t) {
+        return (dst_t == GGML_TYPE_Q3_K || dst_t == GGML_TYPE_Q2_K) &&
+               (src_t == GGML_TYPE_Q4_K || src_t == GGML_TYPE_Q5_K);
+    }
     // Deterministic Cache-Aware Routing (near-lossless): LLAMA_MOE_CACHE_ROUTE_BIAS=alpha (e.g. 0.05..1.00)
     const float   route_bias_alpha = [] { const char * v = getenv("LLAMA_MOE_CACHE_ROUTE_BIAS"); return v && *v ? std::max(0.0f, (float) atof(v)) : 0.0f; }();
     // Router-Weight-Aware Dynamic Expert Skip + Surviving-Weight Renormalization: LLAMA_MOE_CACHE_SKIP_WT=tau (e.g. 0.25..0.55)
@@ -1530,19 +1538,26 @@ struct llama_moe_cache::impl {
             const char * v = getenv("LLAMA_MOE_CACHE_SG_Q4K");
             return v && atoi(v) != 0;
         }();
+        const bool sg_quant_gu_only = [] {
+            const char * v = getenv("LLAMA_MOE_CACHE_SG_QUANT");
+            return v && strcmp(v, "q2_k_gu") == 0;
+        }();
         const ggml_type sg_quant_bt = [] {
             const char * v = getenv("LLAMA_MOE_CACHE_SG_QUANT");
             if (!v || !*v) { return GGML_TYPE_COUNT; }
             if (strcmp(v, "q3_k") == 0) { return GGML_TYPE_Q3_K; }
+            if (strcmp(v, "q2_k") == 0 || strcmp(v, "q2_k_gu") == 0) { return GGML_TYPE_Q2_K; }
             return GGML_TYPE_COUNT;
         }();
         auto bank_type_for = [&](const group & g, const ggml_tensor * t) -> ggml_type {
             const int32_t l0 = g.layers[0];
             const bool is_edge = (sg_et_lo_q > 0 && l0 < sg_et_lo_q) || (sg_et_hi_q > 0 && l0 >= (int32_t) model.layers.size() - sg_et_hi_q);
             if (sg_quant_bt != GGML_TYPE_COUNT && is_supergraph_layer(l0) && !is_edge &&
-                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K) &&
-                (t->ne[0] % ggml_blck_size(sg_quant_bt) == 0)) {
-                return sg_quant_bt;
+                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K)) {
+                const ggml_type bt = (sg_quant_gu_only && t == model.layers[l0].ffn_down_exps) ? GGML_TYPE_Q3_K : sg_quant_bt;
+                if (t->ne[0] % ggml_blck_size(bt) == 0) {
+                    return bt;
+                }
             }
             if (sg_q3k && is_supergraph_layer(l0) && !is_edge &&
                 t->type == GGML_TYPE_Q4_K && (t->ne[0] % ggml_blck_size(GGML_TYPE_Q3_K) == 0)) {
@@ -2211,8 +2226,7 @@ struct llama_moe_cache::impl {
                     const size_t dst_sz   = bank->nb[2];
                     if (bank->type != w->type) {
                         const int64_t nelem = w->ne[0] * w->ne[1];
-                        if (devices[g.id].requant_fn && bank->type == GGML_TYPE_Q3_K &&
-                            (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K)) {
+                        if (devices[g.id].requant_fn && is_gpu_requant_pair(bank->type, w->type)) {
                             for (const auto & f : fills) {
                                 devices[g.id].requant_fn(devices[g.id].backend, bank,
                                     (const uint8_t *) w->data + (size_t) f.expert * src_sz,
@@ -2248,14 +2262,25 @@ struct llama_moe_cache::impl {
                     }
                 }
                 n_up += fills.size();
-                llama_evict(mr);
+                if (should_evict_layer(il)) {
+                    llama_evict(mr);
+                }
             }
         }
         size_t ram_budget = (size_t) 12288 << 20;
         if (const char * v = getenv("LLAMA_MOE_CACHE_PREFILL_RAM_MIB"); v != nullptr && *v != '\0') {
             ram_budget = (size_t) std::max(0LL, atoll(v)) << 20;
         }
-        std::sort(rest.begin(), rest.end(), by_count);
+        if (supergraph_edge_lo > 0 || supergraph_edge_hi > 0) {
+            std::sort(rest.begin(), rest.end(), [&](const cand & a, const cand & b) {
+                const bool ea = !is_supergraph_layer(a.il);
+                const bool eb = !is_supergraph_layer(b.il);
+                if (ea != eb) { return ea > eb; }
+                return by_count(a, b);
+            });
+        } else {
+            std::sort(rest.begin(), rest.end(), by_count);
+        }
         llama_memory_ranges mr;
         size_t bytes_ram = 0;
         for (const cand & c : rest) {
@@ -2531,7 +2556,7 @@ struct llama_moe_cache::impl {
                         mr_ev.push_back({ (const uint8_t *) l.experts[ip]->data + (size_t) p.e*sz, sz });
                     }
                     slots[p.e] = p.s;
-                    if (!last_cpu_tok.empty()) {
+                    if (!last_cpu_tok.empty() && should_evict_layer(il)) {
                         last_cpu_tok[il][p.e] = -1;
                     }
                     n_commit_staged++;
@@ -2569,13 +2594,13 @@ struct llama_moe_cache::impl {
                     mr_ev.push_back({ src_e, sz });
                 }
                 slots[p.e] = p.s;
-                if (!last_cpu_tok.empty()) {
+                if (!last_cpu_tok.empty() && should_evict_layer(il)) {
                     last_cpu_tok[il][p.e] = -1; // i18.2: its host pages are evicted below, so it is cold again
                 }
                 (staged ? n_commit_staged : n_commit_fallback)++;
             }
             pend[il].clear();
-            if (!mr_ev.empty()) {
+            if (!mr_ev.empty() && should_evict_layer(il)) {
                 if (to_worker) {
                     worker_push(true, std::move(mr_ev));
                 } else {
@@ -2918,7 +2943,9 @@ struct llama_moe_cache::impl {
         // host pages get evicted after its upload, so it is cold again
         if (!last_cpu_tok.empty() && n_tok <= 8) {
             for (const auto & f : cpu)   { if (!skipped(f.expert)) { last_cpu_tok[il][f.expert] = tok_gen; } }
-            for (const auto & f : fills) { last_cpu_tok[il][f.expert] = -1; }
+            if (should_evict_layer(il)) {
+                for (const auto & f : fills) { last_cpu_tok[il][f.expert] = -1; }
+            }
         }
         lap(tm.prefetch);
 
@@ -2942,8 +2969,7 @@ struct llama_moe_cache::impl {
             const size_t dst_sz      = bank->nb[2];
             if (bank->type != w->type) {
                 const int64_t nelem = w->ne[0] * w->ne[1];
-                if (devices[g.id].requant_fn && bank->type == GGML_TYPE_Q3_K &&
-                    (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K)) {
+                if (devices[g.id].requant_fn && is_gpu_requant_pair(bank->type, w->type)) {
                     for (const auto & f : fills) {
                         devices[g.id].requant_fn(backend, bank,
                             (const uint8_t *) w->data + (size_t) f.expert * src_sz,
@@ -2986,7 +3012,7 @@ struct llama_moe_cache::impl {
 
         // the uploaded experts now live in VRAM: drop their host pages so RAM holds the CPU-side experts instead of duplicates
         // (cudaMemcpyAsync from pageable memory has copied to staging before returning; a re-touch just faults back in)
-        if (!fills.empty() && !uploaded) {
+        if (!fills.empty() && !uploaded && should_evict_layer(il)) {
             llama_memory_ranges mr;
             mr.reserve(l.experts.size()*fills.size());
             for (const ggml_tensor * w : l.experts) {
@@ -3427,8 +3453,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                             size_t exp_bytes = 0;
                             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                                 if (g.banks[ip]->type != l.experts[ip]->type &&
-                                    !(can_rq && g.banks[ip]->type == GGML_TYPE_Q3_K &&
-                                      (l.experts[ip]->type == GGML_TYPE_Q4_K || l.experts[ip]->type == GGML_TYPE_Q5_K))) {
+                                    !(can_rq && impl::is_gpu_requant_pair(g.banks[ip]->type, l.experts[ip]->type))) {
                                     type_ok = false; break;
                                 }
                                 exp_bytes += l.experts[ip]->nb[2];
@@ -3635,8 +3660,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                             size_t exp_bytes = 0;
                             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                                 if (g.banks[ip]->type != l.experts[ip]->type &&
-                                    !(can_rq && g.banks[ip]->type == GGML_TYPE_Q3_K &&
-                                      (l.experts[ip]->type == GGML_TYPE_Q4_K || l.experts[ip]->type == GGML_TYPE_Q5_K))) {
+                                    !(can_rq && impl::is_gpu_requant_pair(g.banks[ip]->type, l.experts[ip]->type))) {
                                     type_ok = false; break;
                                 }
                                 exp_bytes += l.experts[ip]->nb[2];
