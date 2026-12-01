@@ -1032,11 +1032,16 @@ static __global__ void add_rms_norm_mul_f32(
         const float4 * a4 = (const float4 *) ar;
         const float4 * b4 = (const float4 *) br;
         float4 * r4 = (float4 *) rr;
+        const bool single_pass = (ncols4 <= block_size);
+        float4 s_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int i = tid; i < ncols4; i += block_size) {
             const float4 av = a4[i];
             const float4 bv = b4[i];
             const float4 s  = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
             r4[i] = s;
+            if (single_pass) {
+                s_reg = s;
+            }
             tmp += s.x*s.x + s.y*s.y + s.z*s.z + s.w*s.w;
         }
         tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
@@ -1045,7 +1050,7 @@ static __global__ void add_rms_norm_mul_f32(
         float4 * n4 = (float4 *) nr;
         block_q8_1 * q8_row = q8_1_dst ? (q8_1_dst + (int64_t) row * (ncols / QK8_1)) : nullptr;
         for (int i = tid; i < ncols4; i += block_size) {
-            const float4 s  = r4[i];
+            const float4 s  = single_pass ? s_reg : r4[i];
             const float4 wv = w4[i];
             const float4 nv = make_float4(scale * s.x * wv.x, scale * s.y * wv.y, scale * s.z * wv.z, scale * s.w * wv.w);
             n4[i] = nv;
@@ -1106,6 +1111,10 @@ void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx,
         } else {
             add_rms_norm_mul_f32<bs, false><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, nullptr, ncols, eps);
         }
+    } else if (do_vec && ncols <= 2048) {
+        constexpr int bs = 512;
+        const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
+        add_rms_norm_mul_f32<bs, true><<<nrows, bs, shmem, stream>>>(a_d, b_d, w_d, res_d, norm_d, q8_1_d, ncols, eps);
     } else {
         constexpr int bs = 1024;
         const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
@@ -1224,15 +1233,20 @@ static __global__ void rms_norm_gated_f32(
         const float4 * w4 = (const float4 *) w;
         const float4 * g4 = (const float4 *) gr;
         float4 * d4       = (float4 *) dr;
+        const bool single_pass = (ncols4 <= block_size);
+        float4 xv_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int i = tid; i < ncols4; i += block_size) {
             const float4 xv = x4[i];
+            if (single_pass) {
+                xv_reg = xv;
+            }
             tmp += xv.x*xv.x + xv.y*xv.y + xv.z*xv.z + xv.w*xv.w;
         }
         tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
         const float scale = rsqrtf(tmp / ncols + eps);
         block_q8_1 * q8_row = q8_1_dst ? (q8_1_dst + (int64_t) row * (ncols / QK8_1)) : nullptr;
         for (int i = tid; i < ncols4; i += block_size) {
-            const float4 xv = x4[i];
+            const float4 xv = single_pass ? xv_reg : x4[i];
             const float4 wv = w4[i];
             const float4 gv = g4[i];
             const float sx = gv.x / (1.0f + expf(-gv.x));
@@ -1285,7 +1299,11 @@ void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
         q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream, q8_slot);
     }
 
-    if (ncols <= 256) {
+    if (do_vec && ncols <= 128) {
+        constexpr int bs = 32;
+        rms_norm_gated_f32<bs, true><<<nrows, bs, 0, stream>>>(
+            (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, q8_1_d, ncols, eps);
+    } else if (ncols <= 256) {
         constexpr int bs = 64;
         const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
         if (do_vec) {
