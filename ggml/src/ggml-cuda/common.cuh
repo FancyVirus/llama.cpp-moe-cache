@@ -1599,9 +1599,7 @@ struct ggml_backend_cuda_context {
         }
         const size_t min_alloc = needed > (1u << 20) ? needed : (size_t) (1u << 20);
         if (cache.buf != nullptr) {
-            CUDA_CHECK(cudaFree(cache.buf));
-            cache.buf      = nullptr;
-            cache.buf_size = 0;
+            return nullptr; // never cudaFree a buffer pointer that may be baked into captured CUDA graphs
         }
         CUDA_CHECK(cudaMalloc(&cache.buf, min_alloc));
         cache.buf_size = min_alloc;
