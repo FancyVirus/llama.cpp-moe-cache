@@ -3803,6 +3803,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     }
                     if (end < cgraph->n_nodes) {
                         add_alloc_deps(i, end);
+                        params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[end]);
                         i = end;
                         continue;
                     }

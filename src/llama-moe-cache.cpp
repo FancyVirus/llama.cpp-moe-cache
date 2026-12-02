@@ -731,6 +731,10 @@ struct llama_moe_cache::impl {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_PROMPT");
         return v && atoi(v) != 0;
     }();
+    const int64_t sg_prompt_min = [] {
+        const char * v = getenv("LLAMA_MOE_CACHE_SG_PROMPT_MIN");
+        return v && *v ? (int64_t) std::max(8, atoi(v)) : (int64_t) 128;
+    }();
     const bool sg_fast_sync = [] {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_FAST_SYNC");
         return v && atoi(v) != 0;
@@ -2283,7 +2287,8 @@ struct llama_moe_cache::impl {
         if (l.route_bias != nullptr) {
             const float hi = sg ? 0.0f : (1.0f + route_bias_alpha);
             const float lo = sg ? -1.0f : 1.0f;
-            float * rb = l.route_bias_ptr ? l.route_bias_ptr : l.route_bias_host.data();
+            // Use pageable route_bias_host so cudaMemcpyAsync stages before returning (prevents pinned reuse race)
+            float * rb = l.route_bias_host.data();
             bool changed = false;
             for (size_t e = 0; e < ne; ++e) {
                 const float v = slots[e] < g.n_slots ? hi : lo;
@@ -2310,11 +2315,11 @@ struct llama_moe_cache::impl {
             }
         }
         if (l.slot_map_dev != nullptr) {
-            // Dirty-only flush of slot_map_dev (2 KiB) so unchanged layers skip redundant H2D copies
+            // Dirty-only flush from pageable shadow so async H2D cannot race with pinned slot_map mutations
             const size_t nb = ggml_nbytes(l.slot_map_dev);
             if (l.slot_map_dev_shadow.size() != ne || std::memcmp(l.slot_map_dev_shadow.data(), slots, nb) != 0) {
                 l.slot_map_dev_shadow.assign(slots, slots + ne);
-                ggml_backend_tensor_set_async(backend(il), l.slot_map_dev, slots, 0, nb);
+                ggml_backend_tensor_set_async(backend(il), l.slot_map_dev, l.slot_map_dev_shadow.data(), 0, nb);
             }
         }
     }
@@ -2892,6 +2897,7 @@ struct llama_moe_cache::impl {
                     float s_all = 0.0f, s_kept = 0.0f;
                     for (int32_t k = 0; k < n_used; ++k) {
                         const int32_t e = ids[t*n_used + k];
+                        if (e < 0 || e >= n_expert_model) { continue; }
                         const float   w = weights_buf[t*n_used + k];
                         s_all += w;
                         if (skip_mark.empty() || !skip_mark[e]) {
@@ -3596,8 +3602,8 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
         pimpl->sg_sync_stage     = 0;
         pimpl->sg_last_full_step = 0;
         pimpl->sg_last_edge_step = 0;
-        pimpl->sg_refresh_mode   = ((pimpl->sg_prompt && n_tokens > 32) || n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
-        if (!(pimpl->sg_prompt && n_tokens > 32) || !pimpl->sg_async_refresh || pimpl->sg_prompt_staged ||
+        pimpl->sg_refresh_mode   = ((pimpl->sg_prompt && n_tokens > pimpl->sg_prompt_min) || n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
+        if (!(pimpl->sg_prompt && n_tokens > pimpl->sg_prompt_min) || !pimpl->sg_async_refresh || pimpl->sg_prompt_staged ||
                 pimpl->sg_d2h_mode != 3 || (n_outputs == 0 && pimpl->sg_prompt_chunks < 2)) {
             return pimpl->sg_refresh_mode != prev;
         }
@@ -3624,6 +3630,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
         if (do_sync_full) {
             wait_stage();
             pimpl->commit_sg_h2d();
+            pimpl->sg_d2h_mode = 0;
             pimpl->sg_last_full_step = step;
             pimpl->sg_last_edge_step = step;
             pimpl->sg_refresh_mode = 2;
@@ -4095,6 +4102,15 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
 
     const bool full_res_il = pimpl->is_full_resident_layer(il);
+    if (full_res_il && selected_experts->ne[1] > 8) {
+        const auto & l = pimpl->layers[il];
+        const auto & g = pimpl->groups[l.ig];
+        for (size_t ip = 0; ip < l.experts.size() && ip < g.banks.size(); ++ip) {
+            if (g.banks[ip]->type != l.experts[ip]->type) {
+                return {}; // prefill uses native host precision; decode (<= 8) keeps splits=1/1
+            }
+        }
+    }
     const bool sg_refresh_layer = !pimpl->draft_mode && !full_res_il && pimpl->sg_refresh_mode != 0 && il >= 0 && il < (int32_t) pimpl->layers.size() &&
         pimpl->is_supergraph_layer(il) &&
         (pimpl->sg_refresh_mode == 3 ||
@@ -4103,7 +4119,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const bool sg_direct = !sg_refresh_layer &&
         il >= 0 && il < (int32_t) pimpl->layers.size() && pimpl->layers[il].ig >= 0 &&
         selected_experts->ne[1] > 0 && selected_experts->ne[1] <= pimpl->supergraph_max_tok &&
-        (full_res_il || selected_experts->ne[1] <= 8 || (pimpl->sg_prompt && selected_experts->ne[1] > 32)) &&
+        (full_res_il || selected_experts->ne[1] <= 8 || (pimpl->sg_prompt && selected_experts->ne[1] > pimpl->sg_prompt_min)) &&
         (full_res_il || pimpl->draft_mode || pimpl->is_supergraph_layer(il)) &&
         pimpl->layers[il].slot_map_dev != nullptr &&
         pimpl->groups[pimpl->layers[il].ig].lru.n_filled > 0 &&
