@@ -1532,7 +1532,7 @@ struct llama_moe_cache::impl {
             };
             static const bool edge_keep_ends_grp = [] {
                 const char * v = getenv("LLAMA_MOE_CACHE_EDGE_QUANT");
-                return v && strcmp(v, "q2_k_gu_keep_ends") == 0;
+                return v && (strcmp(v, "q2_k_gu_keep_ends") == 0 || strcmp(v, "q3_k_keep_ends") == 0);
             }();
             auto tier_of = [&](int32_t l) -> int {
                 const bool s = is_supergraph_layer(l);
@@ -1599,7 +1599,7 @@ struct llama_moe_cache::impl {
             const char * v = getenv("LLAMA_MOE_CACHE_EDGE_QUANT");
             if (!v || !*v) { return GGML_TYPE_COUNT; }
             if (strcmp(v, "q4_k") == 0) { return GGML_TYPE_Q4_K; }
-            if (strcmp(v, "q3_k") == 0 || strcmp(v, "q3_k_gu") == 0) { return GGML_TYPE_Q3_K; }
+            if (strcmp(v, "q3_k") == 0 || strcmp(v, "q3_k_gu") == 0 || strcmp(v, "q3_k_keep_ends") == 0) { return GGML_TYPE_Q3_K; }
             if (strcmp(v, "iq3_xxs") == 0 || strcmp(v, "iq3_xxs_gu") == 0) { return GGML_TYPE_IQ3_XXS; }
             if (strcmp(v, "iq2_s") == 0 || strcmp(v, "iq2_s_gu") == 0) { return GGML_TYPE_IQ2_S; }
             if (strcmp(v, "q2_k") == 0 || strcmp(v, "q2_k_gu") == 0 || strcmp(v, "q2_k_gu_keep_ends") == 0) { return GGML_TYPE_Q2_K; }
@@ -1614,7 +1614,7 @@ struct llama_moe_cache::impl {
         }();
         const bool edge_keep_ends = [] {
             const char * v = getenv("LLAMA_MOE_CACHE_EDGE_QUANT");
-            return v && strcmp(v, "q2_k_gu_keep_ends") == 0;
+            return v && (strcmp(v, "q2_k_gu_keep_ends") == 0 || strcmp(v, "q3_k_keep_ends") == 0);
         }();
         const ggml_type sg_edge_quant_bt = [] {
             const char * v = getenv("LLAMA_MOE_CACHE_SG_EDGE_QUANT");
@@ -1860,14 +1860,20 @@ struct llama_moe_cache::impl {
                 const int32_t max_slots = g.layers.size()*n_expert;
                 bool edge_full_ok = false;
                 if (sg_share > 0.0) {
-                    size_t sg_bytes = 0, edge_bytes = 0, edge_full_bytes = 0;
+                    auto is_end_grp = [&](const group & o) {
+                        const int32_t l0 = o.layers[0];
+                        return edge_keep_ends && !is_supergraph_layer(l0) && (l0 == 0 || l0 == (int32_t) model.layers.size() - 1);
+                    };
+                    size_t sg_bytes = 0, edge_bytes = 0, edge_full_bytes = 0, inner_full_bytes = 0, end_full_bytes = 0;
                     for (const group & o : groups) {
                         if (o.id == g.id) {
                             if (is_supergraph_layer(o.layers[0])) {
                                 sg_bytes += o.host_bytes;
                             } else {
                                 edge_bytes += o.host_bytes;
-                                edge_full_bytes += alloc_size(o, (int32_t) o.layers.size() * (int32_t) o.ref[0]->ne[2]);
+                                const size_t ofull = alloc_size(o, (int32_t) o.layers.size() * (int32_t) o.ref[0]->ne[2]);
+                                edge_full_bytes += ofull;
+                                if (is_end_grp(o)) { end_full_bytes += ofull; } else { inner_full_bytes += ofull; }
                             }
                         }
                     }
@@ -1880,6 +1886,14 @@ struct llama_moe_cache::impl {
                             budget = (size_t) ((double) sg_budget * g.host_bytes / sg_bytes);
                         } else if (edge_raw >= edge_full_bytes) {
                             edge_full_ok = true;
+                        } else if (edge_keep_ends && inner_full_bytes > 0 && edge_cap >= inner_full_bytes) {
+                            // Water-fill inner edge layers (L1, L43..L46) to 100% full_res (0 splits), remainder to native L0/Llast
+                            if (!is_end_grp(g)) {
+                                edge_full_ok = true;
+                            } else {
+                                const size_t g_full = alloc_size(g, max_slots);
+                                budget = (size_t) ((double) (edge_cap - inner_full_bytes) * ((double) g_full / (double) std::max<size_t>(1, end_full_bytes)));
+                            }
                         } else {
                             const size_t g_full = alloc_size(g, max_slots);
                             budget = (size_t) ((double) edge_cap * ((double) g_full / (double) edge_full_bytes));
