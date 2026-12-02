@@ -206,9 +206,10 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
             cache.ne11            = dst->ne[1];
             cache.ne12            = dst->ne[2];
             cache.ne13            = dst->ne[3];
-            cache.s11             = dst->nb[1] / sizeof(float);
-            cache.s12             = dst->nb[2] / sizeof(float);
-            cache.s13             = dst->nb[3] / sizeof(float);
+            const size_t elem_sz  = ggml_type_size(dst->type);
+            cache.s11             = dst->nb[1] / elem_sz;
+            cache.s12             = dst->nb[2] / elem_sz;
+            cache.s13             = dst->nb[3] / elem_sz;
             cache.ne10_padded     = dst->ne[0];
             cache.flat_ne         = total_ne;
             cache.valid           = true;
