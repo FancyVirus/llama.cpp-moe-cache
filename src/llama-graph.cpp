@@ -2648,7 +2648,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
         } else if (hparams.expert_weights_norm_eps > 0.0f) {
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
-        } else if (selected_experts_in == nullptr && n_tokens > 32 && moe_cache != nullptr &&
+        } else if (selected_experts_in == nullptr && n_tokens > 8 && moe_cache != nullptr &&
                    n_tokens <= moe_cache->supergraph_max_tok() && moe_cache->is_supergraph(il) &&
                    !moe_cache->is_full_resident(il) && selection_probs_unmasked != selection_probs &&
                    gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT && arch != LLM_ARCH_GROVEMOE) {

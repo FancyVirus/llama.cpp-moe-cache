@@ -1675,6 +1675,7 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_vy = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    bool shared_q4_k = false;
     // Multi-output sibling MUL_MAT fusion (ncols_dst == 1, !has_fusion)
     static constexpr int GGML_CUDA_MM_MULTI_MAX = 3;
     int          multi_n = 0;

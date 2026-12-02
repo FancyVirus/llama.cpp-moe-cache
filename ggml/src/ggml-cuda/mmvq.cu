@@ -910,6 +910,31 @@ static __global__ void mul_mat_vec_q(
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
+    if constexpr (type == GGML_TYPE_Q3_K) {
+        if (shared_expert && fusion.shared_q4_k) {
+            constexpr int qi4 = QI4_K;
+            constexpr int vdr4 = VDR_Q4_K_Q8_1_MMVQ;
+            constexpr int blocks_per_iter4 = vdr4 * nwarps * warp_size / qi4;
+            for (int kbx = tid / (qi4 / vdr4); kbx < blocks_per_row_x; kbx += blocks_per_iter4) {
+                const int kby = kbx * (QK_K / QK8_1);
+                const int kqs = vdr4 * (tid % (qi4 / vdr4));
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                    for (int i = 0; i < rows_per_cuda_block; ++i) {
+                        tmp[j][i] += vec_dot_q4_K_q8_1(vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                tmp_gate[j][i] += vec_dot_q4_K_q8_1(vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            }
+                        }
+                    }
+                }
+            }
+            goto mmvq_epilogue;
+        }
+    }
+
     // Half-warp parallelization when 2 rows fit in 1 warp (e.g. K=512 down_exps/down_shexp for Q2_K..Q6_K):
     // lanes 0..15 compute row0, lanes 16..31 compute row0+1 concurrently instead of leaving half the warp idle.
     if constexpr (nwarps == 1 && rows_per_cuda_block == 2 && !has_fusion && (qi/vdr) <= (warp_size/2)) {
@@ -1765,17 +1790,18 @@ void ggml_cuda_mul_mat_vec_q(
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
 
         if (fusion->shared_up) {
+            const bool mixed_q3_q4 = (src0->type == GGML_TYPE_Q3_K && fusion->shared_up->type == GGML_TYPE_Q4_K);
             GGML_ASSERT(ids && fusion->shared_dst);
             GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale);
             GGML_ASSERT(ne03 == 1 && ne13 == 1);
-            GGML_ASSERT(fusion->shared_up->type == src0->type && ggml_is_contiguous(fusion->shared_up));
+            GGML_ASSERT((fusion->shared_up->type == src0->type || mixed_q3_q4) && ggml_is_contiguous(fusion->shared_up));
             GGML_ASSERT(fusion->shared_up->ne[0] == ne00 && fusion->shared_up->ne[1] == ne01);
-            GGML_ASSERT(fusion->shared_up->nb[1] == nb01 && ggml_is_matrix(fusion->shared_up));
+            GGML_ASSERT((mixed_q3_q4 || fusion->shared_up->nb[1] == nb01) && ggml_is_matrix(fusion->shared_up));
             GGML_ASSERT(fusion->shared_dst->type == GGML_TYPE_F32 && ggml_is_contiguous(fusion->shared_dst));
             GGML_ASSERT(fusion->shared_dst->ne[0] == ne0 && fusion->shared_dst->ne[1] == ne2);
             if (fusion->gate) {
                 GGML_ASSERT(fusion->shared_gate && ne11 == 1);
-                GGML_ASSERT(fusion->shared_gate->type == src0->type && ggml_are_same_shape(fusion->shared_up, fusion->shared_gate));
+                GGML_ASSERT(fusion->shared_gate->type == fusion->shared_up->type && ggml_are_same_shape(fusion->shared_up, fusion->shared_gate));
                 GGML_ASSERT(ggml_is_contiguous(fusion->shared_gate));
                 fusion_local.shared_gate = fusion->shared_gate->data;
             } else {
@@ -1785,6 +1811,7 @@ void ggml_cuda_mul_mat_vec_q(
             fusion_local.shared_up  = fusion->shared_up->data;
             fusion_local.shared_dst = (float *) fusion->shared_dst->data;
             fusion_local.shared_stride_col_dst = fusion->shared_dst->nb[1] / ts_dst;
+            fusion_local.shared_q4_k = mixed_q3_q4;
         }
 
         if (fusion->x_bias) {

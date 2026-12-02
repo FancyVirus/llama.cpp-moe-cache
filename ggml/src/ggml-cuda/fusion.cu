@@ -218,11 +218,13 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const ggml_tensor * input = up->src[1];
     const ggml_tensor * weight = up->src[0];
     const ggml_tensor * shared_weight = shared_up->src[0];
+    const bool same_or_q3_q4 = (weight->type == shared_weight->type && weight->nb[1] == shared_weight->nb[1]) ||
+                               (weight->type == GGML_TYPE_Q3_K && shared_weight->type == GGML_TYPE_Q4_K);
     if (input->op != GGML_OP_RESHAPE || input->src[0] != shared_up->src[1] ||
             input->ne[1] != 1 || input->ne[3] != 1 || !ggml_is_contiguous(input) ||
             !ggml_is_contiguous(shared_up->src[1]) || !ggml_is_matrix(shared_up->src[1]) ||
-            weight->type != shared_weight->type || weight->ne[0] != shared_weight->ne[0] ||
-            weight->ne[1] != shared_weight->ne[1] || weight->nb[1] != shared_weight->nb[1] || weight->ne[3] != 1 ||
+            !same_or_q3_q4 || shared_gate->src[0]->type != shared_weight->type || weight->ne[0] != shared_weight->ne[0] ||
+            weight->ne[1] != shared_weight->ne[1] || weight->ne[3] != 1 ||
             !ggml_is_matrix(shared_weight) || !ggml_is_contiguous(shared_weight) ||
             !ggml_is_contiguous(shared_gate->src[0]) || !ggml_is_contiguous(routed) || !ggml_is_contiguous(shared)) {
         return false;
@@ -2198,6 +2200,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_MUL_MAT_ID && !cuda_ctx->in_concurrent_event &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
+            (cgraph->nodes[i + 2]->src[1]->src[0]->type == cgraph->nodes[i + 5]->src[1]->src[0]->type || cgraph->nodes[i + 2]->ne[2] == 1) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
         const int outputs[] = { i + 2, i + 5 };
         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2)) {
@@ -2231,8 +2234,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             !node->view_src && !shared->view_src && (shared->flags & GGML_TENSOR_FLAG_COMPUTE) &&
             node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && ggml_is_contiguous_2(rw) &&
             sx != node && sx->view_src != node &&
-            sw->type == rw->type && sw->ne[0] == rw->ne[0] && sw->ne[1] == rw->ne[1] &&
-            sw->nb[1] == rw->nb[1] && ggml_is_matrix(sw) && ggml_is_contiguous(sw) &&
+            ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) || (rw->type == GGML_TYPE_Q3_K && sw->type == GGML_TYPE_Q4_K)) &&
+            sw->ne[0] == rw->ne[0] && sw->ne[1] == rw->ne[1] &&
+            ggml_is_matrix(sw) && ggml_is_contiguous(sw) &&
             sx->type == rx->type && sx->ne[0] == rx->ne[0] && sx->ne[1] == 1 && sx->ne[2] == 1 && sx->ne[3] == 1 &&
             shared->type == GGML_TYPE_F32 && ggml_is_contiguous(shared) &&
             shared->ne[0] == node->ne[0] && shared->ne[1] == 1 && shared->ne[2] == 1 && shared->ne[3] == 1) {
@@ -3549,7 +3553,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 if (j > i + 1) {
                     std::rotate(cgraph->nodes + i + 1, cgraph->nodes + j, cgraph->nodes + j + 1);
                 }
-                if (sw->type == rw->type && sw->nb[1] == rw->nb[1]) {
+                if ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) || (rw->type == GGML_TYPE_Q3_K && sw->type == GGML_TYPE_Q4_K)) {
                     add_alloc_deps(i, i + 1);
                     params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[i + 1]);
                 }
@@ -3803,7 +3807,6 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     }
                     if (end < cgraph->n_nodes) {
                         add_alloc_deps(i, end);
-                        params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[end]);
                         i = end;
                         continue;
                     }
